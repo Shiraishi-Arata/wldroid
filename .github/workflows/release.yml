@@ -102,11 +102,16 @@ jobs:
             -PskipCompositor=true -PskipProot=true -PskipVirgl=true -PskipShims=true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.GPG_SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.GPG_SIGNING_PASSWORD }}
       - name: Publish to filesystem Maven repo
         run: |
           ./gradlew publishAllPublicationsToFileSystemMavenRepoRepository \
             -PoverrideVersion=${{ steps.version.outputs.version }} \
             -PskipCompositor=true -PskipProot=true -PskipVirgl=true -PskipShims=true
+        env:
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.GPG_SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.GPG_SIGNING_PASSWORD }}
       - name: Collect AARs
         run: |
           mkdir -p release-artifacts
