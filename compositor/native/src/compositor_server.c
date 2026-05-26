@@ -74,6 +74,7 @@
 #include "compositor_server.h"
 #include "input_handler.h"
 #include "text_input_handler.h"
+#include "clipboard_handler.h"
 
 #if WLR_HAS_XWAYLAND
 #include <wlr/xwayland.h>
@@ -623,7 +624,8 @@ static struct wlr_renderer *try_create_gles2_renderer(void) {
 #endif /* WLR_HAS_GLES2_RENDERER */
 
 struct compositor_server *compositor_server_create(ANativeWindow *window,
-                                                   bool xwayland_enabled) {
+                                                   bool xwayland_enabled,
+                                                   bool android_clipboard_bridge_enabled) {
     struct compositor_server *server = calloc(1, sizeof(*server));
     if (!server) {
         wlr_log(WLR_ERROR, "Failed to allocate compositor_server");
@@ -639,6 +641,10 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
     setenv("WLR_SCENE_DISABLE_DIRECT_SCANOUT", "1", 1);
 
     server->native_window = window;
+    server->clipboard_event_pipe[0] = -1;
+    server->clipboard_event_pipe[1] = -1;
+    server->clipboard_command_pipe[0] = -1;
+    server->clipboard_command_pipe[1] = -1;
 
     /* ---- Wayland display ---- */
     server->wl_display = wl_display_create();
@@ -789,6 +795,14 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
     server->xdg_shell = wlr_xdg_shell_create(server->wl_display, 3);
     server->seat = wlr_seat_create(server->wl_display, "seat0");
 
+    /* ---- Clipboard selection handler ---- */
+    if (clipboard_handler_init(server) != 0) {
+        wlr_log(WLR_ERROR, "clipboard_handler_init failed");
+        /* Non-fatal: compositor works without clipboard forwarding */
+    }
+    clipboard_handler_set_android_bridge_enabled(server,
+                                                 android_clipboard_bridge_enabled);
+
     server->new_xdg_toplevel.notify = on_new_xdg_toplevel;
     wl_signal_add(&server->xdg_shell->events.new_toplevel,
                   &server->new_xdg_toplevel);
@@ -867,6 +881,7 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
     return server;
 
 err_alloc:
+    clipboard_handler_destroy(server);
     if (server->allocator) {
         wlr_allocator_destroy(server->allocator);
     }
@@ -936,6 +951,9 @@ void compositor_server_destroy(struct compositor_server *server) {
 
     /* Clean up text input handler (before input handler — depends on keyboard). */
     text_input_handler_destroy(server);
+
+    /* Clean up clipboard handler. */
+    clipboard_handler_destroy(server);
 
     /* Clean up input handler. */
     input_handler_destroy(server);

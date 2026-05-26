@@ -1,5 +1,6 @@
 package nu.shel.wldroid.ui
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.os.SystemClock
 import android.system.ErrnoException
@@ -37,10 +38,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -139,6 +144,7 @@ fun CompositorSurface(
     val keyboardController = remember(surfaceState) {
         CompositorKeyboardController(surfaceState) { surfaceViewRef }
     }
+    val context = LocalContext.current
 
     val density = LocalDensity.current
     val imeBottomInset = WindowInsets.ime.getBottom(density)
@@ -187,6 +193,31 @@ fun CompositorSurface(
                     surfaceState = surfaceState,
                     keyboardInputEnabled = { currentInputMode.value.hasKeyboardInput },
                 ) { surfaceViewRef }
+            }
+        }
+    }
+
+    DisposableEffect(surfaceState, compositorState, context) {
+        if (compositorState != CompositorState.RUNNING ||
+            !surfaceState.config.androidClipboardBridgeEnabled
+        ) {
+            onDispose { }
+        } else {
+            val clipboardManager = context.getSystemService(ClipboardManager::class.java)
+            if (clipboardManager == null) {
+                onDispose { }
+            } else {
+                val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+                val bridge = AndroidClipboardBridge(
+                    clipboardManager = clipboardManager,
+                    input = surfaceState.session.input,
+                    scope = bridgeScope,
+                )
+                bridge.start()
+                onDispose {
+                    bridge.stop()
+                    bridgeScope.cancel()
+                }
             }
         }
     }

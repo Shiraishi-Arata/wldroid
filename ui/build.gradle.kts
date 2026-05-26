@@ -51,6 +51,7 @@ dependencies {
     implementation(libs.lifecycle.runtime.ktx)
 
     api(libs.coroutines.core)
+    implementation(libs.coroutines.android)
 
     testImplementation(libs.junit)
     testImplementation(libs.truth)

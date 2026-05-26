@@ -23,6 +23,14 @@ data class CompositorConfig(
     val testClientEnabled: Boolean = false,
     /** Path for the AHB registry Unix socket used for GPU buffer sharing with VirGL. */
     val ahbRegistrySocketPath: String = "",
+    /**
+     * Enable the Android clipboard bridge that syncs plain text between the
+     * Android `ClipboardManager` and the guest Wayland selection. Defaults to
+     * true so the library works out of the box; set to false to disable both
+     * directions of the bridge. Disabling it leaves guest-internal Wayland
+     * selections (including primary selection) working unchanged.
+     */
+    val androidClipboardBridgeEnabled: Boolean = true,
 ) {
     /**
      * Validate that this config is internally consistent.

@@ -5,11 +5,11 @@
  * on the configurable class nu.shel.wldroid.compositor.CompositorServer.
  *
  * Exposed methods:
- *   nativeStartCompositor(Surface, String, String, boolean)
+ *   nativeStartCompositor(Surface, String, String, boolean, boolean)
  *   nativeStopCompositor()
- *   nativeGetSocketName() → String
- *   nativeGetClientCount() → int
- *   nativeGetXWaylandDisplay() → String
+ *   nativeGetSocketName() -> String
+ *   nativeGetClientCount() -> int
+ *   nativeGetXWaylandDisplay() -> String
  *   nativeResizeOutput(int, int)
  *   nativePauseCompositor()
  *   nativeResumeCompositor(Surface)
@@ -23,8 +23,11 @@
  *   nativeDeleteSurroundingTextInCodePoints(int, int)
  *   nativeImeShown()
  *   nativeImeHidden()
- *   nativeGetImePipeFd() → int
- *   nativeHasActiveTextInput() → boolean
+ *   nativeGetImePipeFd() -> int
+ *   nativeHasActiveTextInput() -> boolean
+ *   nativeSetAndroidClipboardBridgeEnabled(boolean)
+ *   nativeGetClipboardPipeFd() -> int
+ *   nativeSetClipboardText(String)
  *   nativeStartTestClient()
  *
  * The compositor event loop runs on a dedicated pthread so it never blocks
@@ -32,11 +35,13 @@
  */
 #include <jni.h>
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -44,6 +49,8 @@
 #include "compositor_server.h"
 #include "input_handler.h"
 #include "text_input_handler.h"
+#include "clipboard_handler.h"
+#include "clipboard_util.h"
 #include "test_client.h"
 
 #define LOG_TAG "WLDroidCompositor"
@@ -89,7 +96,8 @@ static void *compositor_thread_func(void *arg) {
 static void native_start_compositor(JNIEnv *env, jobject thiz,
                                     jobject surface, jstring cache_dir,
                                     jstring xkb_base_path,
-                                    jboolean xwayland_enabled) {
+                                    jboolean xwayland_enabled,
+                                    jboolean android_clipboard_bridge_enabled) {
     (void)thiz;
 
     pthread_mutex_lock(&g_server_mutex);
@@ -144,7 +152,10 @@ static void native_start_compositor(JNIEnv *env, jobject thiz,
         }
     }
 
-    g_server = compositor_server_create(window, xwayland_enabled);
+    g_server = compositor_server_create(
+        window,
+        xwayland_enabled,
+        android_clipboard_bridge_enabled == JNI_TRUE);
     /* The compositor's output now holds its own ANativeWindow reference,
      * so we always release the JNI-obtained reference. */
     ANativeWindow_release(window);
@@ -445,6 +456,77 @@ static jboolean native_has_active_text_input(JNIEnv *env, jobject thiz) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Clipboard                                                           */
+/* ------------------------------------------------------------------ */
+
+static void native_set_android_clipboard_bridge_enabled(JNIEnv *env,
+                                                        jobject thiz,
+                                                        jboolean enabled) {
+    (void)env; (void)thiz;
+    pthread_mutex_lock(&g_server_mutex);
+    if (g_server) {
+        clipboard_handler_set_android_bridge_enabled(g_server,
+                                                     enabled == JNI_TRUE);
+    }
+    pthread_mutex_unlock(&g_server_mutex);
+}
+
+static jint native_get_clipboard_pipe_fd(JNIEnv *env, jobject thiz) {
+    (void)env; (void)thiz;
+    pthread_mutex_lock(&g_server_mutex);
+    int source_fd = g_server ? clipboard_handler_get_event_fd(g_server) : -1;
+    jint fd = source_fd >= 0 ? dup(source_fd) : -1;
+    if (source_fd >= 0 && fd < 0) {
+        LOGW("nativeGetClipboardPipeFd: dup failed: %s", strerror(errno));
+    }
+    pthread_mutex_unlock(&g_server_mutex);
+    return fd;
+}
+
+static void native_set_clipboard_text(JNIEnv *env, jobject thiz, jstring text) {
+    (void)thiz;
+    if (!text) return;
+
+    jsize utf16_length = (*env)->GetStringLength(env, text);
+    const jchar *utf16 = (*env)->GetStringChars(env, text, NULL);
+    if (!utf16) {
+        return;
+    }
+
+    size_t utf8_length = clipboard_utf16_to_utf8_length(
+        (const uint16_t *)utf16,
+        (size_t)utf16_length);
+    if (utf8_length == SIZE_MAX || utf8_length > CLIPBOARD_MAX_TEXT_BYTES) {
+        LOGW("Dropping oversized Android clipboard text");
+        (*env)->ReleaseStringChars(env, text, utf16);
+        return;
+    }
+
+    char *utf8 = malloc(utf8_length + 1);
+    if (!utf8) {
+        (*env)->ReleaseStringChars(env, text, utf16);
+        return;
+    }
+
+    size_t converted_bytes = 0;
+    if (!clipboard_utf16_to_utf8((const uint16_t *)utf16, (size_t)utf16_length,
+                                 utf8, utf8_length + 1, &converted_bytes)) {
+        (*env)->ReleaseStringChars(env, text, utf16);
+        free(utf8);
+        return;
+    }
+    (*env)->ReleaseStringChars(env, text, utf16);
+
+    pthread_mutex_lock(&g_server_mutex);
+    if (g_server) {
+        clipboard_handler_set_text_from_android(g_server, utf8, converted_bytes);
+    }
+    pthread_mutex_unlock(&g_server_mutex);
+
+    free(utf8);
+}
+
+/* ------------------------------------------------------------------ */
 /* Test client                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -505,7 +587,7 @@ static void native_resume_compositor(JNIEnv *env, jobject thiz,
 
 static const JNINativeMethod g_methods[] = {
     /* Compositor lifecycle */
-    {"nativeStartCompositor",  "(Landroid/view/Surface;Ljava/lang/String;Ljava/lang/String;Z)V",
+    {"nativeStartCompositor",  "(Landroid/view/Surface;Ljava/lang/String;Ljava/lang/String;ZZ)V",
                                 (void *)native_start_compositor},
     {"nativeStopCompositor",   "()V",
                                 (void *)native_stop_compositor},
@@ -549,6 +631,14 @@ static const JNINativeMethod g_methods[] = {
                                 (void *)native_get_ime_pipe_fd},
     {"nativeHasActiveTextInput", "()Z",
                                 (void *)native_has_active_text_input},
+
+    /* Clipboard */
+    {"nativeSetAndroidClipboardBridgeEnabled", "(Z)V",
+                                (void *)native_set_android_clipboard_bridge_enabled},
+    {"nativeGetClipboardPipeFd", "()I",
+                                (void *)native_get_clipboard_pipe_fd},
+    {"nativeSetClipboardText", "(Ljava/lang/String;)V",
+                                (void *)native_set_clipboard_text},
 
     /* Test */
     {"nativeStartTestClient",  "()V",

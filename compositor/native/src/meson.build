@@ -63,6 +63,8 @@ compositor_sources = files(
   'compositor_server.c',
   'input_handler.c',
   'text_input_handler.c',
+  'clipboard_handler.c',
+  'clipboard_util.c',
   'jni_bridge.c',
   'xwayland_surface.c',
   'test_client.c',

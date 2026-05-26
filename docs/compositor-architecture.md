@@ -121,7 +121,7 @@ This enables the VirGL server (running in a separate process) to register AHardw
 
 Bridges the Kotlin `CompositorServer` class to native code:
 
-- **10 JNI methods** registered via `RegisterNatives` in `JNI_OnLoad`
+- JNI methods are registered via `RegisterNatives` in `JNI_OnLoad`
 - **Thread model:** `nativeStartCompositor()` spawns a dedicated pthread for the wlroots event loop
 - **Thread safety:** UI-thread JNI calls (input events, resize) are marshaled to the compositor thread via `wl_event_loop_add_idle` callbacks and atomic variables
 - **Lifecycle:** `nativeStopCompositor()` signals termination and does `pthread_join`
@@ -264,6 +264,7 @@ Guest App (proot)                          Compositor
 | `wl_seat` | v9 | Input device seat |
 | `wl_output` | v4 | Output/display information |
 | `wl_data_device_manager` | v3 | Clipboard / drag-and-drop |
+| `zwp_primary_selection_v1` | v1 | Primary selection clipboard |
 | `xdg_wm_base` | v6 | Window management (toplevel, popup) |
 | `zwp_linux_dmabuf_v1` | v4 | Zero-copy buffer sharing via DMA-BUF |
 | `zwp_text_input_v3` | v1 | Text input / IME integration |
@@ -297,7 +298,10 @@ data class CompositorConfig(
     val gpuMode: String = "AUTO",           // GPU rendering mode
     val testClientEnabled: Boolean = false,  // Enable built-in test pattern client
     val ahbRegistrySocketPath: String = "", // AHB registry socket for GPU buffer sharing
-)
+    val androidClipboardBridgeEnabled: Boolean = true,
+) {}
 ```
 
 The `gpuMode` affects which buffer allocation paths are used and whether the compositor expects DMA-BUF or shared-memory buffers from clients.
+
+Android clipboard forwarding is enabled by default. Set `androidClipboardBridgeEnabled = false` on `CompositorConfig` to disable it; the bridge is plain text only and syncs the normal clipboard with Android, and primary-selection sync to Android is intentionally not implemented. Guest-internal Wayland selections (normal and primary) keep working regardless of the bridge flag. Consumers that need a host-side policy gate (for example, an enterprise DLP setting) should flip `CompositorConfig.androidClipboardBridgeEnabled` based on that policy or call `CompositorInput.setAndroidClipboardBridgeEnabled(...)` at runtime.

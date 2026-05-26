@@ -17,6 +17,7 @@ class CompositorConfigTest {
         assertEquals("AUTO", config.gpuMode)
         assertFalse(config.testClientEnabled)
         assertEquals("", config.ahbRegistrySocketPath)
+        assertTrue(config.androidClipboardBridgeEnabled)
     }
 
     @Test
@@ -27,12 +28,20 @@ class CompositorConfigTest {
             xwaylandEnabled = false,
             gpuMode = "VIRGL",
             testClientEnabled = true,
+            androidClipboardBridgeEnabled = false,
         )
         assertEquals("/data/cache", config.cacheDir)
         assertEquals("/data/xkb", config.xkbBasePath)
         assertFalse(config.xwaylandEnabled)
         assertEquals("VIRGL", config.gpuMode)
         assertTrue(config.testClientEnabled)
+        assertFalse(config.androidClipboardBridgeEnabled)
+    }
+
+    @Test
+    fun `clipboard bridge can be disabled explicitly`() {
+        val config = CompositorConfig(androidClipboardBridgeEnabled = false)
+        assertFalse(config.androidClipboardBridgeEnabled)
     }
 
     @Test

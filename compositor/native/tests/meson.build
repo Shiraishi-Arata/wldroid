@@ -47,3 +47,13 @@ test('keycode_map', test_keycode)
 test_ring = executable('test_ring_buffer',
     'test_ring_buffer.c')
 test('ring_buffer', test_ring)
+
+test_clipboard_util = executable('test_clipboard_util',
+    'test_clipboard_util.c', '../src/clipboard_util.c',
+    include_directories: [include_directories('../src')])
+test('clipboard_util', test_clipboard_util)
+
+test_clipboard_handler = executable('test_clipboard_handler',
+    'test_clipboard_handler.c', '../src/clipboard_util.c',
+    include_directories: [include_directories('../src')])
+test('clipboard_handler', test_clipboard_handler)

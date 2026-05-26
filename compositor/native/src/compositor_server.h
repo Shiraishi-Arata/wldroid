@@ -9,6 +9,8 @@
 #define COMPOSITOR_SERVER_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include <android/native_window.h>
 #include <wayland-server-core.h>
@@ -60,6 +62,19 @@ struct compositor_server {
     int ime_request_pipe[2];         /* [0]=read (Kotlin side), [1]=write (compositor) */
     int text_input_pipe[2];          /* [0]=read, [1]=write; JNI thread → compositor thread */
     struct wl_event_source *text_input_event_source;
+
+    /* Clipboard bridge (created/destroyed by clipboard_handler) */
+    bool android_clipboard_bridge_enabled;
+    int clipboard_event_pipe[2];     /* [0]=read (Kotlin side), [1]=write (compositor) */
+    struct wl_event_source *clipboard_event_write_source;
+    uint8_t *clipboard_event_buffer;
+    size_t clipboard_event_buffer_length;
+    size_t clipboard_event_buffer_offset;
+    int clipboard_command_pipe[2];   /* [0]=read, [1]=write; JNI thread to compositor thread */
+    struct wl_event_source *clipboard_command_event_source;
+    struct wl_list clipboard_android_send_requests;
+    struct wl_listener request_set_selection;
+    struct wl_listener request_set_primary_selection;
 
     /* Pause/resume signaling (UI thread → compositor thread via pipe) */
     bool paused;
@@ -113,7 +128,8 @@ struct compositor_toplevel {
  * initialised.  When false, XWayland is skipped even if compiled in.
  */
 struct compositor_server *compositor_server_create(ANativeWindow *window,
-                                                   bool xwayland_enabled);
+                                                   bool xwayland_enabled,
+                                                   bool android_clipboard_bridge_enabled);
 
 /**
  * Run the Wayland event loop.  Blocks until compositor_server_stop() is

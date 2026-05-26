@@ -137,15 +137,34 @@ class CompositorInputTest {
     }
 
     @Test
-    fun `CompositorInput has exactly 12 public methods`() {
+    fun `clipboard bridge methods exist`() {
+        val enableMethod = findMethod("setAndroidClipboardBridgeEnabled")
+        assertNotNull("setAndroidClipboardBridgeEnabled should exist", enableMethod)
+        assertEquals(1, enableMethod!!.parameterTypes.size)
+        assertEquals(Boolean::class.java, enableMethod.parameterTypes[0])
+
+        val fdMethod = findMethod("getClipboardPipeFd")
+        assertNotNull("getClipboardPipeFd should exist", fdMethod)
+        assertEquals(0, fdMethod!!.parameterTypes.size)
+        assertEquals(Int::class.java, fdMethod.returnType)
+
+        val textMethod = findMethod("setClipboardText")
+        assertNotNull("setClipboardText should exist", textMethod)
+        assertEquals(1, textMethod!!.parameterTypes.size)
+        assertEquals(String::class.java, textMethod.parameterTypes[0])
+    }
+
+    @Test
+    fun `CompositorInput has exactly 15 public methods`() {
         // touch, key, pointer motion, pointer button, pointer scroll,
         // commitText, deleteSurroundingText, deleteSurroundingTextInCodePoints,
-        // imeShown, imeHidden, getImePipeFd, hasActiveTextInput
+        // imeShown, imeHidden, getImePipeFd, hasActiveTextInput,
+        // setAndroidClipboardBridgeEnabled, getClipboardPipeFd, setClipboardText
         val publicMethods = CompositorInput::class.java.declaredMethods
             .filter { java.lang.reflect.Modifier.isPublic(it.modifiers) }
         assertEquals(
-            "Expected 12 public methods on CompositorInput",
-            12,
+            "Expected 15 public methods on CompositorInput",
+            15,
             publicMethods.size,
         )
     }

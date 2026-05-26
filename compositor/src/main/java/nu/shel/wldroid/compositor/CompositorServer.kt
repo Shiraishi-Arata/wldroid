@@ -4,7 +4,7 @@ import android.view.Surface
 
 /**
  * Low-level wrapper around the native wlroots compositor.
- * This is the JNI bridge class — native methods are registered here via JNI_OnLoad.
+ * This is the JNI bridge class. Native methods are registered here via JNI_OnLoad.
  */
 class CompositorServer {
     companion object {
@@ -14,7 +14,13 @@ class CompositorServer {
     }
 
     // Compositor lifecycle
-    external fun nativeStartCompositor(surface: Surface, cacheDir: String, xkbBasePath: String, xwaylandEnabled: Boolean)
+    external fun nativeStartCompositor(
+        surface: Surface,
+        cacheDir: String,
+        xkbBasePath: String,
+        xwaylandEnabled: Boolean,
+        androidClipboardBridgeEnabled: Boolean,
+    )
     external fun nativeStopCompositor()
     external fun nativePauseCompositor()
     external fun nativeResumeCompositor(surface: Surface)
@@ -38,6 +44,11 @@ class CompositorServer {
     external fun nativeImeHidden()
     external fun nativeGetImePipeFd(): Int
     external fun nativeHasActiveTextInput(): Boolean
+
+    // Clipboard
+    external fun nativeSetAndroidClipboardBridgeEnabled(enabled: Boolean)
+    external fun nativeGetClipboardPipeFd(): Int
+    external fun nativeSetClipboardText(text: String)
 
     // Test
     external fun nativeStartTestClient()

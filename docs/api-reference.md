@@ -22,6 +22,7 @@ class CompositorServer {
         cacheDir: String,
         xkbBasePath: String,
         xwaylandEnabled: Boolean,
+        androidClipboardBridgeEnabled: Boolean,
     )
     external fun nativeStopCompositor()
     external fun nativePauseCompositor()
@@ -46,6 +47,11 @@ class CompositorServer {
     external fun nativeImeHidden()
     external fun nativeGetImePipeFd(): Int
     external fun nativeHasActiveTextInput(): Boolean
+
+    // Clipboard
+    external fun nativeSetAndroidClipboardBridgeEnabled(enabled: Boolean)
+    external fun nativeGetClipboardPipeFd(): Int
+    external fun nativeSetClipboardText(text: String)
 
     // Testing
     external fun nativeStartTestClient()
@@ -102,7 +108,13 @@ data class CompositorConfig(
     val xwaylandTmpDir: String = "",        // Override /tmp for XWayland sockets (required on Android)
     val gpuMode: String = "AUTO",           // GPU mode (AUTO, SOFTWARE, VIRGL_GLES, etc.)
     val testClientEnabled: Boolean = false,  // Enable built-in test pattern client
-    val ahbRegistrySocketPath: String = "", // AHB registry socket for GPU buffer sharing
+    // AHB registry socket for GPU buffer sharing.
+    val ahbRegistrySocketPath: String = "",
+    // Sync plain text between Android `ClipboardManager` and the guest Wayland
+    // selection. Defaults to true; set to false to disable both directions of
+    // the bridge. Disabling it leaves guest-internal Wayland selections
+    // (including primary selection) working unchanged.
+    val androidClipboardBridgeEnabled: Boolean = true,
 ) {
     // Validates that all required paths exist and settings are consistent.
     // Throws IllegalStateException if xwaylandEnabled is true and
@@ -159,10 +171,17 @@ class CompositorInput(server: CompositorServer) {
     fun notifyImeHidden()
     fun getImePipeFd(): Int
     fun hasActiveTextInput(): Boolean
+
+    // Clipboard bridge
+    fun setAndroidClipboardBridgeEnabled(enabled: Boolean)
+    fun getClipboardPipeFd(): Int
+    fun setClipboardText(text: String)
 }
 ```
 
 `deleteSurroundingText()` accepts Android/Java UTF-16 counts. `deleteSurroundingTextInCodePoints()` is for IMEs or custom views that already provide Unicode code-point counts. Counts are clamped natively to keep fallback synthetic delete handling bounded. `getImePipeFd()` is a low-level signal pipe used by custom Android views to learn when the focused Wayland text input asks the host IME to show (`S`) or hide (`H`). Managed `CompositorSurface` reads this pipe for you.
+
+Clipboard forwarding is enabled by default. Set `CompositorConfig.androidClipboardBridgeEnabled = false` to disable the Android clipboard bridge entirely; guest-internal Wayland selections (including primary selection) keep working. `CompositorSession` passes the config value to native startup and `CompositorInput.setAndroidClipboardBridgeEnabled(...)` flips it at runtime. The bridge is plain text only and syncs the normal clipboard. It accepts the guest primary selection for guest-internal use, but it does not sync primary selection to Android. `CompositorSurface` seeds the guest from the current Android clipboard when the bridge starts. `getClipboardPipeFd()` returns a duplicated read fd that the caller owns and must close.
 
 
 ---

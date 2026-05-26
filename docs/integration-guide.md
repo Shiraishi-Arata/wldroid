@@ -233,6 +233,19 @@ The `CompositorSession.xwaylandDisplay` StateFlow will emit `null`. Only pure
 Wayland clients can connect. This reduces startup overhead and avoids the need
 for an XWayland binary in the proot environment.
 
+### Android clipboard forwarding
+
+Android clipboard forwarding is enabled by default. The Android `ClipboardManager` and the guest Wayland selection sync plain text both ways. To disable it (for example, when the consuming app has its own data-loss-prevention policy), set the flag to false:
+
+```kotlin
+val config = CompositorConfig(
+    cacheDir = context.cacheDir.absolutePath,
+    androidClipboardBridgeEnabled = false,
+)
+```
+
+The bridge is plain text only and syncs the normal clipboard. When managed by `CompositorSurface`, it seeds the guest from the current Android clipboard when the bridge starts. Guest primary selection is accepted for guest-internal use, but primary selection is not synced to Android. The bridge can also be flipped at runtime with `CompositorSession.input.setAndroidClipboardBridgeEnabled(...)`.
+
 ### Android viewport zoom and keyboard behavior
 
 `CompositorSurface` defaults are designed to work without app-side glue:
