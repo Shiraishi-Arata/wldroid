@@ -1,5 +1,32 @@
 /*
  * clipboard_handler.c: Wayland selection and Android clipboard bridge.
+ *
+ * Sync plain text between the guest Wayland normal selection and the
+ * Android `ClipboardManager`. Plain text only; the guest primary
+ * selection is accepted for guest-internal use but is not synced to
+ * Android. Wires up two seat listeners (`request_set_selection`,
+ * `request_set_primary_selection`) and an Android-side `wlr_data_source`
+ * (`android_clipboard_source`) that serves paste requests from the
+ * pending Android clipboard text. All work happens on the compositor
+ * event-loop thread; JNI threads only ever poke us via two pipes.
+ *
+ * Threading and pipe ownership
+ *
+ *   - `clipboard_event_pipe`: one-shot length-prefixed frames written
+ *     by the compositor and read by Kotlin on a dup of [0]. Both ends
+ *     live for the lifetime of `compositor_server`.
+ *   - `clipboard_command_pipe`: single-byte wakeups from JNI threads to
+ *     the compositor thread. 'd' = disable observed, drop in-flight
+ *     output. 't' = drain the pending Android-to-guest queue.
+ *   - `clipboard_pending_text`: per-server FIFO of Android-to-guest
+ *     payloads. Bounded (16 entries / 128 KiB) with drop-oldest
+ *     overflow so the freshest user action wins.
+ *
+ * Failure mode for `clipboard_handler_init`: returns -1 if either pipe
+ * cannot be created. The compositor still functions without the
+ * Android bridge but the public flag in `compositor_server` is left
+ * disabled so consumers can detect the degraded state via
+ * `clipboard_handler_get_event_fd() == -1`.
  */
 #define _GNU_SOURCE
 #include "clipboard_handler.h"
@@ -7,7 +34,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -23,23 +49,26 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/util/log.h>
 
+#include "clipboard_queue.h"
 #include "clipboard_util.h"
 #include "compositor_server.h"
 
 #define LOG_TAG "ClipboardHandler"
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
+/* Command-pipe wire format. */
+#define CLIPBOARD_CMD_DISABLE 'd'
+#define CLIPBOARD_CMD_TEXT    't'
+
+/* Pending-text queue cap. */
+#define CLIPBOARD_PENDING_MAX_COUNT 16
+#define CLIPBOARD_PENDING_MAX_BYTES (CLIPBOARD_MAX_TEXT_BYTES * 4)
+
 struct android_clipboard_source {
     struct wlr_data_source source;
     struct compositor_server *server;
     char *text;
     size_t text_length;
-};
-
-struct pending_android_clipboard_text {
-    char *text;
-    size_t bytes;
-    struct pending_android_clipboard_text *next;
 };
 
 struct clipboard_read_request {
@@ -67,43 +96,25 @@ struct android_clipboard_send_request {
 
 static const struct wlr_data_source_impl android_source_impl;
 
-#define PENDING_ANDROID_TEXT_MAX_COUNT 16
-#define PENDING_ANDROID_TEXT_MAX_BYTES (CLIPBOARD_MAX_TEXT_BYTES * 4)
-
-static pthread_mutex_t pending_android_text_mutex = PTHREAD_MUTEX_INITIALIZER;
-static struct pending_android_clipboard_text *pending_android_text_head = NULL;
-static struct pending_android_clipboard_text *pending_android_text_tail = NULL;
-static size_t pending_android_text_count = 0;
-static size_t pending_android_text_bytes = 0;
-
 static struct android_clipboard_source *android_source_from_source(
         struct wlr_data_source *source) {
     if (!source || source->impl != &android_source_impl) {
         return NULL;
     }
-    return (struct android_clipboard_source *)((char *)source -
-        offsetof(struct android_clipboard_source, source));
+    struct android_clipboard_source *android_source;
+    return wl_container_of(source, android_source, source);
 }
 
 static const char *choose_source_mime_type(struct wlr_data_source *source) {
     if (!source) {
         return NULL;
     }
-
-    const char *best = NULL;
-    int best_rank = -1;
-    char **mime_type;
-    wl_array_for_each(mime_type, &source->mime_types) {
-        int rank = clipboard_text_mime_rank(*mime_type);
-        if (rank < 0) {
-            continue;
-        }
-        if (!best || rank < best_rank) {
-            best = *mime_type;
-            best_rank = rank;
-        }
-    }
-    return best;
+    /* `wl_array::data` is a contiguous `char **` of `size / sizeof(char *)`
+     * entries; delegate to the shared util helper so both production and
+     * tests exercise the same MIME ranker. */
+    return clipboard_choose_text_mime_type(
+        (const char *const *)source->mime_types.data,
+        source->mime_types.size / sizeof(char *));
 }
 
 static bool set_fd_nonblocking(int fd) {
@@ -118,6 +129,17 @@ static bool clipboard_bridge_enabled(struct compositor_server *server) {
     return server &&
         __atomic_load_n(&server->android_clipboard_bridge_enabled,
                         __ATOMIC_ACQUIRE);
+}
+
+/* True when `link` was previously initialised (with `wl_list_init`) AND is
+ * currently linked into a list. Mirrors `text_input_handler.c`'s helper
+ * so the project has one defensive idiom for wlroots-style list cleanup. */
+static bool wl_link_in_list(struct wl_list *link) {
+    return link->next != NULL && !wl_list_empty(link);
+}
+
+static bool listener_linked(struct wl_listener *listener) {
+    return wl_link_in_list(&listener->link);
 }
 
 static void clear_clipboard_event_buffer(struct compositor_server *server) {
@@ -150,39 +172,17 @@ static void close_clipboard_event_pipe_writer(struct compositor_server *server) 
     }
 }
 
-static void drain_clipboard_event_pipe(struct compositor_server *server) {
-    if (!server || server->clipboard_event_pipe[0] < 0) {
-        return;
-    }
-
-    char buffer[4096];
-    for (;;) {
-        ssize_t n = read(server->clipboard_event_pipe[0], buffer, sizeof(buffer));
-        if (n > 0) {
-            continue;
-        }
-        if (n == 0) {
-            return;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return;
-        }
-        wlr_log(WLR_ERROR, "clipboard: event pipe drain failed: %s",
-                strerror(errno));
-        return;
-    }
-}
-
+/* Cancel any in-flight write state but leave the pipe fds in place so a
+ * Kotlin reader's dup of [0] continues to drain the kernel buffer
+ * naturally. The compositor stops *writing* new frames; we do not read
+ * from [0] (Kotlin's read end) because that races with the dup'd
+ * reader and corrupts framing. */
 static void discard_clipboard_event_output(struct compositor_server *server) {
     if (!server) {
         return;
     }
     remove_clipboard_event_write_source(server);
     clear_clipboard_event_buffer(server);
-    drain_clipboard_event_pipe(server);
 }
 
 static void flush_clipboard_event_buffer(struct compositor_server *server) {
@@ -247,8 +247,10 @@ static void write_clipboard_event(struct compositor_server *server,
             !clipboard_frame_length_is_valid((uint32_t)length)) {
         return;
     }
-    if (server->clipboard_event_buffer) {
-        wlr_log(WLR_DEBUG, "clipboard: dropping event because a write is pending");
+    /* Treat zero-length frames as a no-op: an empty selection from the
+     * guest (or a guest source that closes the pipe without writing) must
+     * not silently wipe whatever the user had on the Android clipboard. */
+    if (length == 0) {
         return;
     }
 
@@ -258,8 +260,26 @@ static void write_clipboard_event(struct compositor_server *server,
         return;
     }
     clipboard_frame_encode_length(buffer, (uint32_t)length);
-    if (length > 0) {
-        memcpy(buffer + CLIPBOARD_FRAME_HEADER_BYTES, text, length);
+    memcpy(buffer + CLIPBOARD_FRAME_HEADER_BYTES, text, length);
+
+    if (server->clipboard_event_buffer) {
+        if (server->clipboard_event_buffer_offset == 0) {
+            /* Pending frame has not started writing to the wire yet.
+             * Replace it with the newer payload so "latest wins"
+             * clipboard semantics are preserved. */
+            free(server->clipboard_event_buffer);
+            server->clipboard_event_buffer = buffer;
+            server->clipboard_event_buffer_length = frame_length;
+            server->clipboard_event_buffer_offset = 0;
+            flush_clipboard_event_buffer(server);
+            return;
+        }
+        /* Otherwise the older frame has started flushing on the wire.
+         * Drop the new one (we cannot retract partial bytes). */
+        wlr_log(WLR_DEBUG,
+                "clipboard: dropping event because a partial write is pending");
+        free(buffer);
+        return;
     }
 
     server->clipboard_event_buffer = buffer;
@@ -277,12 +297,6 @@ static void write_clipboard_event(struct compositor_server *server,
     if (!server->clipboard_event_write_source) {
         close_clipboard_event_pipe_writer(server);
     }
-}
-
-static bool listener_linked(struct wl_listener *listener) {
-    return listener->link.next && listener->link.prev &&
-        listener->link.next != &listener->link &&
-        listener->link.prev != &listener->link;
 }
 
 static void clipboard_read_request_destroy(struct clipboard_read_request *request) {
@@ -324,6 +338,39 @@ static void clipboard_read_source_destroy(struct wl_listener *listener, void *da
     clipboard_read_request_destroy(request);
 }
 
+/* Lazily allocate the per-request read buffer the first time we get
+ * data. The bridge caps payloads at CLIPBOARD_MAX_TEXT_BYTES, but a
+ * tighter starting size keeps the allocator off the hot path for the
+ * common case of short selections. We grow up to the cap on demand. */
+static bool ensure_read_buffer(struct clipboard_read_request *request,
+                               size_t needed) {
+    if (request->buffer && needed <= request->length + 1) {
+        return true;
+    }
+    if (needed > CLIPBOARD_MAX_TEXT_BYTES + 1) {
+        return false;
+    }
+    /* Grow geometrically up to the cap. Starting at 1 KiB covers the
+     * common case (short selections) without zero-filling 32 KiB. */
+    size_t capacity = request->buffer ? request->length + 1 : 1024;
+    while (capacity < needed) {
+        if (capacity > CLIPBOARD_MAX_TEXT_BYTES + 1) {
+            capacity = CLIPBOARD_MAX_TEXT_BYTES + 1;
+            break;
+        }
+        size_t doubled = capacity * 2;
+        capacity = doubled > CLIPBOARD_MAX_TEXT_BYTES + 1
+            ? CLIPBOARD_MAX_TEXT_BYTES + 1
+            : doubled;
+    }
+    char *grown = realloc(request->buffer, capacity);
+    if (!grown) {
+        return false;
+    }
+    request->buffer = grown;
+    return true;
+}
+
 static int clipboard_readable(int fd, uint32_t mask, void *data) {
     struct clipboard_read_request *request = data;
     if (!request) {
@@ -346,6 +393,9 @@ static int clipboard_readable(int fd, uint32_t mask, void *data) {
             char extra;
             ssize_t n = read(fd, &extra, 1);
             if (n > 0) {
+                wlr_log(WLR_DEBUG,
+                        "clipboard: guest selection exceeds %u bytes, dropping",
+                        (unsigned)CLIPBOARD_MAX_TEXT_BYTES);
                 clipboard_read_request_destroy(request);
                 return 0;
             }
@@ -365,18 +415,15 @@ static int clipboard_readable(int fd, uint32_t mask, void *data) {
             clipboard_read_request_destroy(request);
             return 0;
         }
-        if (!request->buffer) {
-            request->buffer = calloc(CLIPBOARD_MAX_TEXT_BYTES + 1, 1);
-            if (!request->buffer) {
-                clipboard_read_request_destroy(request);
-                return 0;
-            }
-        }
-
         size_t remaining = CLIPBOARD_MAX_TEXT_BYTES - request->length;
         if (remaining > (size_t)SSIZE_MAX) {
             remaining = (size_t)SSIZE_MAX;
         }
+        if (!ensure_read_buffer(request, request->length + remaining + 1)) {
+            clipboard_read_request_destroy(request);
+            return 0;
+        }
+
         ssize_t n = read(fd, request->buffer + request->length, remaining);
         if (n > 0) {
             request->length += (size_t)n;
@@ -475,9 +522,7 @@ static void android_clipboard_send_request_destroy(
         wl_list_remove(&request->source_destroy.link);
         wl_list_init(&request->source_destroy.link);
     }
-    if (request->link.next && request->link.prev &&
-            request->link.next != &request->link &&
-            request->link.prev != &request->link) {
+    if (wl_link_in_list(&request->link)) {
         wl_list_remove(&request->link);
         wl_list_init(&request->link);
     }
@@ -556,6 +601,13 @@ static void android_clipboard_send_text(struct android_clipboard_source *source,
             close(fd);
         }
         return;
+    }
+    /* The fd arrived from a Wayland client via SCM_RIGHTS; wayland-server
+     * already sets MSG_CMSG_CLOEXEC so close-on-exec is on, but be
+     * explicit to defend against unknown senders. */
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
     }
     if (!set_fd_nonblocking(fd)) {
         close(fd);
@@ -686,6 +738,11 @@ static void set_text_from_android_on_event_loop(struct compositor_server *server
     if (!server || !server->seat || !clipboard_bridge_enabled(server) || !text) {
         return;
     }
+    /* Treat zero-length writes as no-ops: an empty Android clipboard
+     * must not silently wipe the guest selection. */
+    if (length == 0) {
+        return;
+    }
 
     struct android_clipboard_source *source = android_source_create(server, text, length);
     if (!source) {
@@ -694,67 +751,6 @@ static void set_text_from_android_on_event_loop(struct compositor_server *server
 
     uint32_t serial = wl_display_next_serial(server->wl_display);
     wlr_seat_set_selection(server->seat, &source->source, serial);
-}
-
-static bool enqueue_android_clipboard_text(const char *text, size_t length) {
-    struct pending_android_clipboard_text *pending = calloc(1, sizeof(*pending));
-    if (!pending) {
-        return false;
-    }
-    pending->text = malloc(length + 1);
-    if (!pending->text) {
-        free(pending);
-        return false;
-    }
-    if (length > 0) {
-        memcpy(pending->text, text, length);
-    }
-    pending->text[length] = '\0';
-    pending->bytes = length;
-
-    pthread_mutex_lock(&pending_android_text_mutex);
-    if (pending_android_text_count >= PENDING_ANDROID_TEXT_MAX_COUNT ||
-            pending_android_text_bytes + pending->bytes >
-            PENDING_ANDROID_TEXT_MAX_BYTES) {
-        pthread_mutex_unlock(&pending_android_text_mutex);
-        LOGW("Dropping Android clipboard text: pending queue full");
-        free(pending->text);
-        free(pending);
-        return false;
-    }
-    if (pending_android_text_tail) {
-        pending_android_text_tail->next = pending;
-    } else {
-        pending_android_text_head = pending;
-    }
-    pending_android_text_tail = pending;
-    pending_android_text_count++;
-    pending_android_text_bytes += pending->bytes;
-    pthread_mutex_unlock(&pending_android_text_mutex);
-    return true;
-}
-
-static struct pending_android_clipboard_text *pop_android_clipboard_text(void) {
-    pthread_mutex_lock(&pending_android_text_mutex);
-    struct pending_android_clipboard_text *pending = pending_android_text_head;
-    if (pending) {
-        pending_android_text_head = pending->next;
-        if (!pending_android_text_head) {
-            pending_android_text_tail = NULL;
-        }
-        pending_android_text_count--;
-        pending_android_text_bytes -= pending->bytes;
-    }
-    pthread_mutex_unlock(&pending_android_text_mutex);
-    return pending;
-}
-
-static void clear_pending_android_clipboard_text(void) {
-    struct pending_android_clipboard_text *pending;
-    while ((pending = pop_android_clipboard_text()) != NULL) {
-        free(pending->text);
-        free(pending);
-    }
 }
 
 static int on_clipboard_command_event(int fd, uint32_t mask, void *data) {
@@ -771,7 +767,7 @@ static int on_clipboard_command_event(int fd, uint32_t mask, void *data) {
             ssize_t n = read(fd, buf, sizeof(buf));
             if (n > 0) {
                 for (ssize_t i = 0; i < n; i++) {
-                    if (buf[i] == 'd') {
+                    if (buf[i] == CLIPBOARD_CMD_DISABLE) {
                         disable_requested = true;
                     }
                 }
@@ -792,22 +788,18 @@ static int on_clipboard_command_event(int fd, uint32_t mask, void *data) {
         }
     }
 
-    if (disable_requested) {
-        clear_android_clipboard_send_requests(server);
-        discard_clipboard_event_output(server);
-    }
-
-    if (!clipboard_bridge_enabled(server)) {
+    /* Both branches do the same cleanup; merge them so an idempotent
+     * 'd' wake doesn't run the path twice. */
+    if (disable_requested || !clipboard_bridge_enabled(server)) {
         clear_android_clipboard_send_requests(server);
         discard_clipboard_event_output(server);
         return 0;
     }
 
-    struct pending_android_clipboard_text *pending;
-    while ((pending = pop_android_clipboard_text()) != NULL) {
-        set_text_from_android_on_event_loop(server, pending->text, pending->bytes);
-        free(pending->text);
-        free(pending);
+    struct clipboard_queue_entry *entry;
+    while ((entry = clipboard_queue_pop_head(&server->clipboard_pending_text)) != NULL) {
+        set_text_from_android_on_event_loop(server, entry->text, entry->bytes);
+        clipboard_queue_entry_free(entry);
     }
     return 0;
 }
@@ -822,6 +814,10 @@ static bool wake_clipboard_command_loop(struct compositor_server *server,
         ssize_t rc = write(server->clipboard_command_pipe[1], &command, 1);
         if (rc == 1 ||
                 (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            /* EAGAIN means the wake byte didn't go through but the
+             * compositor is already going to read the pipe (it has
+             * buffered bytes). The consumer treats every wake as
+             * "check state" so this is functionally equivalent. */
             return true;
         }
         if (rc < 0 && errno == EINTR) {
@@ -850,45 +846,58 @@ int clipboard_handler_init(struct compositor_server *server) {
     server->request_set_primary_selection.notify = NULL;
     wl_list_init(&server->request_set_selection.link);
     wl_list_init(&server->request_set_primary_selection.link);
-    clear_pending_android_clipboard_text();
+
+    if (!clipboard_queue_init(&server->clipboard_pending_text,
+                              CLIPBOARD_PENDING_MAX_COUNT,
+                              CLIPBOARD_PENDING_MAX_BYTES)) {
+        wlr_log(WLR_ERROR, "clipboard: failed to init pending-text queue");
+        return -1;
+    }
 
     server->clipboard_event_write_source = NULL;
     server->clipboard_event_buffer = NULL;
     server->clipboard_event_buffer_length = 0;
     server->clipboard_event_buffer_offset = 0;
-    if (pipe2(server->clipboard_event_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
-        if (!set_fd_nonblocking(server->clipboard_event_pipe[1])) {
-            wlr_log(WLR_ERROR, "clipboard: failed to set event pipe nonblocking");
-            close(server->clipboard_event_pipe[0]);
-            close(server->clipboard_event_pipe[1]);
-            server->clipboard_event_pipe[0] = -1;
-            server->clipboard_event_pipe[1] = -1;
-        }
-    } else {
+    /* `pipe2(..., O_NONBLOCK)` sets nonblocking on both ends, so the
+     * earlier extra `set_fd_nonblocking` was a no-op. */
+    if (pipe2(server->clipboard_event_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
         int err = errno;
         wlr_log(WLR_ERROR, "clipboard: failed to create event pipe: %s",
                 strerror(err));
         server->clipboard_event_pipe[0] = -1;
         server->clipboard_event_pipe[1] = -1;
+        clipboard_queue_destroy(&server->clipboard_pending_text);
+        return -1;
     }
-    if (pipe2(server->clipboard_command_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
-        struct wl_event_loop *event_loop = wl_display_get_event_loop(server->wl_display);
-        server->clipboard_command_event_source = wl_event_loop_add_fd(
-            event_loop, server->clipboard_command_pipe[0], WL_EVENT_READABLE,
-            on_clipboard_command_event, server);
-        if (!server->clipboard_command_event_source) {
-            wlr_log(WLR_ERROR, "clipboard: failed to add command event source");
-            close(server->clipboard_command_pipe[0]);
-            close(server->clipboard_command_pipe[1]);
-            server->clipboard_command_pipe[0] = -1;
-            server->clipboard_command_pipe[1] = -1;
-        }
-    } else {
+    if (pipe2(server->clipboard_command_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
         int err = errno;
         wlr_log(WLR_ERROR, "clipboard: failed to create command pipe: %s",
                 strerror(err));
+        close(server->clipboard_event_pipe[0]);
+        close(server->clipboard_event_pipe[1]);
+        server->clipboard_event_pipe[0] = -1;
+        server->clipboard_event_pipe[1] = -1;
         server->clipboard_command_pipe[0] = -1;
         server->clipboard_command_pipe[1] = -1;
+        clipboard_queue_destroy(&server->clipboard_pending_text);
+        return -1;
+    }
+    struct wl_event_loop *event_loop = wl_display_get_event_loop(server->wl_display);
+    server->clipboard_command_event_source = wl_event_loop_add_fd(
+        event_loop, server->clipboard_command_pipe[0], WL_EVENT_READABLE,
+        on_clipboard_command_event, server);
+    if (!server->clipboard_command_event_source) {
+        wlr_log(WLR_ERROR, "clipboard: failed to add command event source");
+        close(server->clipboard_event_pipe[0]);
+        close(server->clipboard_event_pipe[1]);
+        close(server->clipboard_command_pipe[0]);
+        close(server->clipboard_command_pipe[1]);
+        server->clipboard_event_pipe[0] = -1;
+        server->clipboard_event_pipe[1] = -1;
+        server->clipboard_command_pipe[0] = -1;
+        server->clipboard_command_pipe[1] = -1;
+        clipboard_queue_destroy(&server->clipboard_pending_text);
+        return -1;
     }
 
     server->request_set_selection.notify = handle_request_set_selection;
@@ -935,7 +944,7 @@ void clipboard_handler_destroy(struct compositor_server *server) {
         server->clipboard_event_pipe[0] = -1;
     }
     close_clipboard_event_pipe_writer(server);
-    clear_pending_android_clipboard_text();
+    clipboard_queue_destroy(&server->clipboard_pending_text);
     __atomic_store_n(&server->android_clipboard_bridge_enabled, false,
                      __ATOMIC_RELEASE);
 }
@@ -948,8 +957,8 @@ void clipboard_handler_set_android_bridge_enabled(struct compositor_server *serv
     __atomic_store_n(&server->android_clipboard_bridge_enabled, enabled,
                      __ATOMIC_RELEASE);
     if (!enabled) {
-        clear_pending_android_clipboard_text();
-        (void)wake_clipboard_command_loop(server, 'd');
+        clipboard_queue_clear(&server->clipboard_pending_text);
+        (void)wake_clipboard_command_loop(server, CLIPBOARD_CMD_DISABLE);
     }
 }
 
@@ -971,10 +980,19 @@ void clipboard_handler_set_text_from_android(struct compositor_server *server,
         LOGW("Dropping oversized Android clipboard text");
         return;
     }
-    if (!enqueue_android_clipboard_text(text, length)) {
+    /* Zero-length writes are no-ops; do not bother enqueueing. */
+    if (length == 0) {
         return;
     }
-    if (!wake_clipboard_command_loop(server, 't')) {
-        clear_pending_android_clipboard_text();
+    if (!clipboard_queue_push(&server->clipboard_pending_text, text, length)) {
+        LOGW("Dropping Android clipboard text: queue push failed");
+        return;
+    }
+    if (!wake_clipboard_command_loop(server, CLIPBOARD_CMD_TEXT)) {
+        /* Wake failed: undo just the entry we appended. Other in-flight
+         * entries from concurrent producers stay in the queue. */
+        struct clipboard_queue_entry *entry =
+            clipboard_queue_pop_tail(&server->clipboard_pending_text);
+        clipboard_queue_entry_free(entry);
     }
 }

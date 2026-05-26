@@ -25,12 +25,17 @@ data class CompositorConfig(
     val ahbRegistrySocketPath: String = "",
     /**
      * Enable the Android clipboard bridge that syncs plain text between the
-     * Android `ClipboardManager` and the guest Wayland selection. Defaults to
-     * true so the library works out of the box; set to false to disable both
-     * directions of the bridge. Disabling it leaves guest-internal Wayland
-     * selections (including primary selection) working unchanged.
+     * Android `ClipboardManager` and the guest Wayland selection. Defaults
+     * to false; library consumers must opt in after deciding that
+     * cross-trust-boundary clipboard sync matches their privacy posture.
+     * The bridge can also be flipped at runtime through
+     * [CompositorSession.setAndroidClipboardBridgeEnabled] which the
+     * `CompositorSurface` observes via a `StateFlow`.
+     *
+     * Disabling leaves guest-internal Wayland selections (including
+     * primary selection) working unchanged.
      */
-    val androidClipboardBridgeEnabled: Boolean = true,
+    val androidClipboardBridgeEnabled: Boolean = false,
 ) {
     /**
      * Validate that this config is internally consistent.

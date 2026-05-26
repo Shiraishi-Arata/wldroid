@@ -11,27 +11,31 @@
 #include <string.h>
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
+static int current_test_failed = 0;
 
 #define TEST(name) static void name(void)
 #define RUN_TEST(name) do { \
     printf("  %-50s", #name); \
     tests_run++; \
+    current_test_failed = 0; \
     name(); \
-    tests_passed++; \
-    printf("PASS\n"); \
+    if (!current_test_failed) { \
+        tests_passed++; \
+        printf("PASS\n"); \
+    } \
 } while(0)
 
 #define ASSERT_EQ(a, b) do { \
     if ((a) != (b)) { \
         printf("FAIL\n    %s:%d: %s != %s\n", __FILE__, __LINE__, #a, #b); \
-        tests_failed++; tests_passed--; return; \
+        tests_failed++; current_test_failed = 1; return; \
     } \
 } while(0)
 
 #define ASSERT_NEQ(a, b) do { \
     if ((a) == (b)) { \
         printf("FAIL\n    %s:%d: %s == %s\n", __FILE__, __LINE__, #a, #b); \
-        tests_failed++; tests_passed--; return; \
+        tests_failed++; current_test_failed = 1; return; \
     } \
 } while(0)
 

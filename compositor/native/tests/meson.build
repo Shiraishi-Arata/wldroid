@@ -53,7 +53,7 @@ test_clipboard_util = executable('test_clipboard_util',
     include_directories: [include_directories('../src')])
 test('clipboard_util', test_clipboard_util)
 
-test_clipboard_handler = executable('test_clipboard_handler',
-    'test_clipboard_handler.c', '../src/clipboard_util.c',
+test_clipboard_queue = executable('test_clipboard_queue',
+    'test_clipboard_queue.c', '../src/clipboard_queue.c',
     include_directories: [include_directories('../src')])
-test('clipboard_handler', test_clipboard_handler)
+test('clipboard_queue', test_clipboard_queue)

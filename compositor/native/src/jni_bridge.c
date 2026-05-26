@@ -33,7 +33,9 @@
  * The compositor event loop runs on a dedicated pthread so it never blocks
  * the Android UI thread.
  */
+#define _GNU_SOURCE
 #include <jni.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -475,7 +477,11 @@ static jint native_get_clipboard_pipe_fd(JNIEnv *env, jobject thiz) {
     (void)env; (void)thiz;
     pthread_mutex_lock(&g_server_mutex);
     int source_fd = g_server ? clipboard_handler_get_event_fd(g_server) : -1;
-    jint fd = source_fd >= 0 ? dup(source_fd) : -1;
+    /* Use F_DUPFD_CLOEXEC so the duplicate keeps the close-on-exec
+     * flag set by `pipe2(..., O_CLOEXEC)`. Plain dup(2) would clear it
+     * and the dup'd clipboard read fd would leak into proot / virgl /
+     * shim helper / Runtime.exec children. */
+    jint fd = source_fd >= 0 ? fcntl(source_fd, F_DUPFD_CLOEXEC, 0) : -1;
     if (source_fd >= 0 && fd < 0) {
         LOGW("nativeGetClipboardPipeFd: dup failed: %s", strerror(errno));
     }
@@ -488,34 +494,58 @@ static void native_set_clipboard_text(JNIEnv *env, jobject thiz, jstring text) {
     if (!text) return;
 
     jsize utf16_length = (*env)->GetStringLength(env, text);
+    /* Reject oversized inputs *before* pinning the String via
+     * GetStringChars. UTF-8 is at most 4 bytes per code point, so any
+     * input whose UTF-16 code-unit count exceeds CLIPBOARD_MAX_TEXT_BYTES
+     * cannot fit. This keeps a hostile caller from forcing a multi-GB
+     * allocation/pin before the real length check fires. */
+    if (utf16_length < 0 || (size_t)utf16_length > CLIPBOARD_MAX_TEXT_BYTES) {
+        LOGW("Dropping oversized Android clipboard text");
+        return;
+    }
+    if (utf16_length == 0) {
+        return;
+    }
+
     const jchar *utf16 = (*env)->GetStringChars(env, text, NULL);
     if (!utf16) {
+        /* JVM raised OutOfMemoryError; clear it so the next JNI call on
+         * this thread does not fail with the stale exception. */
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return;
     }
 
-    size_t utf8_length = clipboard_utf16_to_utf8_length(
-        (const uint16_t *)utf16,
-        (size_t)utf16_length);
-    if (utf8_length == SIZE_MAX || utf8_length > CLIPBOARD_MAX_TEXT_BYTES) {
-        LOGW("Dropping oversized Android clipboard text");
-        (*env)->ReleaseStringChars(env, text, utf16);
-        return;
-    }
-
-    char *utf8 = malloc(utf8_length + 1);
+    /* Worst-case UTF-8 size is 4 bytes per UTF-16 code unit. Allocate
+     * once for the worst case, encode in a single pass that fails fast
+     * if the running UTF-8 length would exceed the cap, and pass the
+     * exact byte count to the handler. */
+    size_t worst_case = (size_t)utf16_length * 4 + 1;
+    char *utf8 = malloc(worst_case);
     if (!utf8) {
         (*env)->ReleaseStringChars(env, text, utf16);
         return;
     }
 
     size_t converted_bytes = 0;
-    if (!clipboard_utf16_to_utf8((const uint16_t *)utf16, (size_t)utf16_length,
-                                 utf8, utf8_length + 1, &converted_bytes)) {
+    if (!clipboard_utf16_to_utf8_capped((const uint16_t *)utf16,
+                                        (size_t)utf16_length,
+                                        utf8, worst_case,
+                                        CLIPBOARD_MAX_TEXT_BYTES,
+                                        &converted_bytes)) {
+        LOGW("Dropping oversized Android clipboard text");
         (*env)->ReleaseStringChars(env, text, utf16);
         free(utf8);
         return;
     }
     (*env)->ReleaseStringChars(env, text, utf16);
+
+    if (converted_bytes == 0) {
+        /* Treat empty payloads as no-ops; do not wipe the guest selection. */
+        free(utf8);
+        return;
+    }
 
     pthread_mutex_lock(&g_server_mutex);
     if (g_server) {

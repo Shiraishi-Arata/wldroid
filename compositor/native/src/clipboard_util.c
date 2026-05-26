@@ -4,6 +4,7 @@
 #include "clipboard_util.h"
 
 #include <limits.h>
+#include <string.h>
 #include <strings.h>
 
 int clipboard_text_mime_rank(const char *mime_type) {
@@ -52,7 +53,7 @@ bool clipboard_frame_length_is_valid(uint32_t length) {
     return length <= CLIPBOARD_MAX_TEXT_BYTES;
 }
 
-void clipboard_frame_encode_length(uint8_t out[CLIPBOARD_FRAME_HEADER_BYTES],
+void clipboard_frame_encode_length(uint8_t out[static CLIPBOARD_FRAME_HEADER_BYTES],
                                    uint32_t length) {
     out[0] = (uint8_t)(length & 0xffu);
     out[1] = (uint8_t)((length >> 8) & 0xffu);
@@ -60,7 +61,7 @@ void clipboard_frame_encode_length(uint8_t out[CLIPBOARD_FRAME_HEADER_BYTES],
     out[3] = (uint8_t)((length >> 24) & 0xffu);
 }
 
-bool clipboard_frame_decode_length(const uint8_t in[CLIPBOARD_FRAME_HEADER_BYTES],
+bool clipboard_frame_decode_length(const uint8_t in[static CLIPBOARD_FRAME_HEADER_BYTES],
                                    uint32_t *length_out) {
     uint32_t length = (uint32_t)in[0] |
         ((uint32_t)in[1] << 8) |
@@ -156,6 +157,35 @@ bool clipboard_utf16_to_utf8(const uint16_t *utf16, size_t utf16_length,
     for (size_t i = 0; i < utf16_length; i++) {
         uint32_t codepoint = utf16_codepoint_at(utf16, utf16_length, &i);
         write_utf8_codepoint(&cursor, codepoint);
+    }
+    *cursor = '\0';
+    if (bytes_out) {
+        *bytes_out = bytes;
+    }
+    return true;
+}
+
+bool clipboard_utf16_to_utf8_capped(const uint16_t *utf16, size_t utf16_length,
+                                    char *out, size_t out_capacity,
+                                    size_t byte_cap, size_t *bytes_out) {
+    if (!out || out_capacity == 0) {
+        return false;
+    }
+    if (!utf16 && utf16_length > 0) {
+        return false;
+    }
+
+    char *cursor = out;
+    size_t bytes = 0;
+    for (size_t i = 0; i < utf16_length; i++) {
+        uint32_t codepoint = utf16_codepoint_at(utf16, utf16_length, &i);
+        size_t codepoint_bytes = utf8_codepoint_length(codepoint);
+        if (codepoint_bytes > byte_cap - bytes ||
+                codepoint_bytes > (out_capacity - 1) - bytes) {
+            return false;
+        }
+        write_utf8_codepoint(&cursor, codepoint);
+        bytes += codepoint_bytes;
     }
     *cursor = '\0';
     if (bytes_out) {

@@ -6,10 +6,17 @@ import android.view.Surface
  * Low-level wrapper around the native wlroots compositor.
  * This is the JNI bridge class. Native methods are registered here via JNI_OnLoad.
  */
-class CompositorServer {
+open class CompositorServer {
     companion object {
         init {
-            System.loadLibrary("wldroid-compositor")
+            try {
+                System.loadLibrary("wldroid-compositor")
+            } catch (e: UnsatisfiedLinkError) {
+                // Host unit tests run on the JVM without the native
+                // library. Tests subclass CompositorServer and override
+                // the JNI methods they care about; production
+                // consumers always have the library on the lib path.
+            }
         }
     }
 
@@ -45,10 +52,12 @@ class CompositorServer {
     external fun nativeGetImePipeFd(): Int
     external fun nativeHasActiveTextInput(): Boolean
 
-    // Clipboard
-    external fun nativeSetAndroidClipboardBridgeEnabled(enabled: Boolean)
-    external fun nativeGetClipboardPipeFd(): Int
-    external fun nativeSetClipboardText(text: String)
+    // Clipboard bridge (host-side ClipboardManager <-> guest Wayland selection).
+    // These three are `open` so unit tests can subclass `CompositorServer`
+    // and override the JNI methods without loading the native library.
+    open external fun nativeSetAndroidClipboardBridgeEnabled(enabled: Boolean)
+    open external fun nativeGetClipboardPipeFd(): Int
+    open external fun nativeSetClipboardText(text: String)
 
     // Test
     external fun nativeStartTestClient()

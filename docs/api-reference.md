@@ -111,10 +111,10 @@ data class CompositorConfig(
     // AHB registry socket for GPU buffer sharing.
     val ahbRegistrySocketPath: String = "",
     // Sync plain text between Android `ClipboardManager` and the guest Wayland
-    // selection. Defaults to true; set to false to disable both directions of
-    // the bridge. Disabling it leaves guest-internal Wayland selections
-    // (including primary selection) working unchanged.
-    val androidClipboardBridgeEnabled: Boolean = true,
+    // selection. Defaults to FALSE so library consumers opt in to
+    // cross-trust-boundary clipboard sharing. Disabling it leaves guest-internal
+    // Wayland selections (including primary selection) working unchanged.
+    val androidClipboardBridgeEnabled: Boolean = false,
 ) {
     // Validates that all required paths exist and settings are consistent.
     // Throws IllegalStateException if xwaylandEnabled is true and
@@ -176,12 +176,31 @@ class CompositorInput(server: CompositorServer) {
     fun setAndroidClipboardBridgeEnabled(enabled: Boolean)
     fun getClipboardPipeFd(): Int
     fun setClipboardText(text: String)
+
+    // Observable bridge enabled state - changes whenever a caller flips
+    // setAndroidClipboardBridgeEnabled(...). CompositorSurface observes
+    // this via collectAsState() so re-keying its DisposableEffect is
+    // automatic on every transition.
+    val androidClipboardBridgeEnabled: StateFlow<Boolean>
 }
 ```
 
 `deleteSurroundingText()` accepts Android/Java UTF-16 counts. `deleteSurroundingTextInCodePoints()` is for IMEs or custom views that already provide Unicode code-point counts. Counts are clamped natively to keep fallback synthetic delete handling bounded. `getImePipeFd()` is a low-level signal pipe used by custom Android views to learn when the focused Wayland text input asks the host IME to show (`S`) or hide (`H`). Managed `CompositorSurface` reads this pipe for you.
 
-Clipboard forwarding is enabled by default. Set `CompositorConfig.androidClipboardBridgeEnabled = false` to disable the Android clipboard bridge entirely; guest-internal Wayland selections (including primary selection) keep working. `CompositorSession` passes the config value to native startup and `CompositorInput.setAndroidClipboardBridgeEnabled(...)` flips it at runtime. The bridge is plain text only and syncs the normal clipboard. It accepts the guest primary selection for guest-internal use, but it does not sync primary selection to Android. `CompositorSurface` seeds the guest from the current Android clipboard when the bridge starts. `getClipboardPipeFd()` returns a duplicated read fd that the caller owns and must close.
+Clipboard forwarding is **disabled by default**. Library consumers must opt in explicitly by setting `CompositorConfig.androidClipboardBridgeEnabled = true` (or by calling `CompositorInput.setAndroidClipboardBridgeEnabled(true)` at runtime). The bridge syncs plain text between Android `ClipboardManager` and the guest Wayland normal selection; it accepts the guest primary selection for guest-internal use but does not sync primary selection to Android.
+
+`CompositorInput.setAndroidClipboardBridgeEnabled(...)` updates both the native atomic and a `StateFlow<Boolean>` that `CompositorSurface` observes via `collectAsState`. Toggling the flow re-keys the bridge's `DisposableEffect`, so both halves of the bridge start or stop in lockstep. The bridge re-seeds from Android on `ON_RESUME` to pick up host clipboard changes that landed while the app was backgrounded (Android 10+ blocks the listener while the app is not foreground).
+
+**Privacy and security notes.**
+
+- Plain text only; non-text Android items are intentionally not forwarded.
+- Payloads are capped at 32 KiB on both sides; oversize inputs are dropped with a native warning log.
+- Bytes copied from the guest are written to Android via `ClipData.newPlainText(label, text)` with `EXTRA_IS_SENSITIVE = true` (Android 13+) so the host paste preview and accessibility services do not surface the contents. `CompositorSurface` defaults the label to the host app's loadable label (`applicationInfo.loadLabel(...)`), falling back to the package name and finally `"WLDroid"` so the system clipboard editor surfaces the consumer's brand instead of the library's.
+- `getClipboardPipeFd()` returns a duplicated read fd (created with `F_DUPFD_CLOEXEC`) that the caller owns and must close. Each call returns a fresh dup; fetch it once per bridge lifetime.
+- On Android 10+, `ClipboardManager.primaryClip` and `OnPrimaryClipChangedListener` are gated on app focus. The bridge tolerates the resulting `null` reads and re-seeds on `ON_RESUME`.
+- The wire format on the event pipe is a 4-byte little-endian UTF-8 byte length followed by the payload; constants live in `compositor/native/src/clipboard_util.h` (`CLIPBOARD_MAX_TEXT_BYTES`, `CLIPBOARD_FRAME_HEADER_BYTES`) with matching `internal const val`s in `AndroidClipboardBridge.kt`.
+
+**Breaking change in this release.** The `CompositorServer.nativeStartCompositor(...)` JNI signature gained an `androidClipboardBridgeEnabled: Boolean` parameter. Consumers that call this method directly (rather than via `CompositorSession.start`) must update their call sites. The default was also flipped from `true` to `false`; consumers relying on the previous default must opt in.
 
 
 ---

@@ -20,6 +20,8 @@
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_xdg_shell.h>
 
+#include "clipboard_queue.h"
+
 #if WLR_HAS_XWAYLAND
 struct wlr_xwayland;
 #endif
@@ -63,7 +65,17 @@ struct compositor_server {
     int text_input_pipe[2];          /* [0]=read, [1]=write; JNI thread → compositor thread */
     struct wl_event_source *text_input_event_source;
 
-    /* Clipboard bridge (created/destroyed by clipboard_handler) */
+    /*
+     * Clipboard bridge (created/destroyed by clipboard_handler).
+     *
+     * `clipboard_event_pipe`: [0] read end is dup()'d to Kotlin via JNI
+     * and forms the only Kotlin-visible read surface. [1] write end is
+     * compositor-private; only the compositor thread writes to it.
+     * `clipboard_command_pipe`: [0] read end is bound to the compositor
+     * event loop; [1] write end is poked from JNI threads to wake the
+     * loop with a one-byte command ('d' to disable, 't' to drain the
+     * pending text queue).
+     */
     bool android_clipboard_bridge_enabled;
     int clipboard_event_pipe[2];     /* [0]=read (Kotlin side), [1]=write (compositor) */
     struct wl_event_source *clipboard_event_write_source;
@@ -73,6 +85,7 @@ struct compositor_server {
     int clipboard_command_pipe[2];   /* [0]=read, [1]=write; JNI thread to compositor thread */
     struct wl_event_source *clipboard_command_event_source;
     struct wl_list clipboard_android_send_requests;
+    struct clipboard_queue clipboard_pending_text; /* JNI thread -> compositor */
     struct wl_listener request_set_selection;
     struct wl_listener request_set_primary_selection;
 

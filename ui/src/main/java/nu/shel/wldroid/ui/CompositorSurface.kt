@@ -42,6 +42,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -197,28 +200,59 @@ fun CompositorSurface(
         }
     }
 
-    DisposableEffect(surfaceState, compositorState, context) {
+    // Observe the runtime bridge flag so a host that flips it via
+    // `CompositorInput.setAndroidClipboardBridgeEnabled(...)` (e.g. a
+    // DLP policy change) re-keys this DisposableEffect and the bridge
+    // is started/stopped in lockstep. The initial value is taken from
+    // `CompositorConfig.androidClipboardBridgeEnabled`.
+    val bridgeEnabled by surfaceState.session.input.androidClipboardBridgeEnabled
+        .collectAsState()
+    val clipboardManager = remember(context) {
+        context.getSystemService(ClipboardManager::class.java)
+    }
+    val clipboardLabel: CharSequence = remember(context) {
+        // Use the host app's loadable label so the system clipboard
+        // editor, accessibility surfaces, and IME clipboard tab show
+        // "<host app> pasted ..." rather than a hardcoded "WLDroid"
+        // brand for every consumer. Falls back to the package name and
+        // then to the bridge default if neither resolves.
+        runCatching {
+            context.applicationInfo
+                ?.loadLabel(context.packageManager)
+                ?.toString()
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull() ?: context.packageName ?: AndroidClipboardBridge.DEFAULT_CLIPBOARD_LABEL
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(surfaceState, compositorState, bridgeEnabled, clipboardManager) {
         if (compositorState != CompositorState.RUNNING ||
-            !surfaceState.config.androidClipboardBridgeEnabled
+            !bridgeEnabled ||
+            clipboardManager == null
         ) {
-            onDispose { }
-        } else {
-            val clipboardManager = context.getSystemService(ClipboardManager::class.java)
-            if (clipboardManager == null) {
-                onDispose { }
-            } else {
-                val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-                val bridge = AndroidClipboardBridge(
-                    clipboardManager = clipboardManager,
-                    input = surfaceState.session.input,
-                    scope = bridgeScope,
-                )
-                bridge.start()
-                onDispose {
-                    bridge.stop()
-                    bridgeScope.cancel()
-                }
+            return@DisposableEffect onDispose { }
+        }
+        val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val bridge = AndroidClipboardBridge(
+            clipboardManager = clipboardManager,
+            input = surfaceState.session.input,
+            scope = bridgeScope,
+            clipboardLabel = clipboardLabel,
+        )
+        bridge.start()
+        // Re-seed on ON_RESUME so a foreground return picks up any
+        // host clipboard change that landed while the activity was
+        // backgrounded (Android 10+ blocks the listener while the app
+        // is not focused).
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                bridge.reseedFromAndroidClipboard()
             }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            bridge.stop()
+            bridgeScope.cancel()
         }
     }
 

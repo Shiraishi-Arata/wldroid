@@ -210,5 +210,8 @@ class CompositorSession(private val config: CompositorConfig) {
     }
 
     // Input forwarding (delegates to server)
-    val input: CompositorInput = CompositorInput(server)
+    val input: CompositorInput = CompositorInput(
+        server,
+        initialAndroidClipboardBridgeEnabled = config.androidClipboardBridgeEnabled,
+    )
 }
