@@ -28,7 +28,7 @@ elif [ -n "${ANDROID_NDK:-}" ]; then
     NDK="$ANDROID_NDK"
 else
     # Search for the highest NDK version in the SDK
-    SDK_ROOT="${ANDROID_SDK_ROOT:-/opt/android-sdk-update-manager}"
+    SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/opt/android-sdk-update-manager}}"
     NDK_DIR="$SDK_ROOT/ndk"
     if [ -d "$NDK_DIR" ]; then
         NDK="$NDK_DIR/$(ls -1 "$NDK_DIR" | sort -V | tail -1)"
