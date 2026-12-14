@@ -47,7 +47,9 @@ val pomAction = Action<MavenPom> {
 
 mavenPublishing.withGroovyBuilder {
     "publishToMavenCentral"()
-    "signAllPublications"()
+    if (!project.hasProperty("wldroid.skipSigning")) {
+        "signAllPublications"()
+    }
     "coordinates"("nu.shel.wldroid", publishArtifactId, rootProject.version.toString())
     "pom"(pomAction)
 }
