@@ -97,7 +97,7 @@ c_link_args = ['-llog', '-landroid', '-lEGL', '-lGLESv2', '-lnativewindow']
 [properties]
 # Only search our subprojects for cross deps — block host system pkg-config
 # from leaking host libraries (e.g. ICU) into the Android cross build.
-pkg_config_libdir = ['$BUILD_DIR/meson-uninstalled']
+pkg_config_libdir = ['$CROSS_DIR/pkgconfig-cross', '$BUILD_DIR/meson-uninstalled']
 
 [host_machine]
 system = 'android'
@@ -197,6 +197,22 @@ if [ -f "$BUILD_DIR/build.ninja" ] && \
     echo "=== Wiping stale build dir (missing native file config) ==="
     rm -rf "$BUILD_DIR"
 fi
+
+# The NDK ships Vulkan headers and the loader but no pkg-config file.
+VULKAN_PC_DIR="$CROSS_DIR/pkgconfig-cross"
+mkdir -p "$VULKAN_PC_DIR"
+cat > "$VULKAN_PC_DIR/vulkan.pc" <<EOF
+prefix=$TOOLCHAIN/sysroot/usr
+exec_prefix=\${prefix}
+libdir=$TOOLCHAIN/sysroot/usr/lib/aarch64-linux-android/29
+includedir=\${prefix}/include
+
+Name: Vulkan
+Description: Android NDK Vulkan loader and headers
+Version: 1.3.0
+Libs: -L\${libdir} -lvulkan
+Cflags: -I\${includedir}
+EOF
 
 # ── Configure ──
 # Use --subproject-dir to point Meson at external/ for dependency subprojects.

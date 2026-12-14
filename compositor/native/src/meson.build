@@ -78,14 +78,13 @@ if meson.is_cross_build()
     cc.find_library('log'),
   ]
 
-  egl_dep = cc.find_library('EGL', required: false)
-  glesv2_dep = cc.find_library('GLESv2', required: false)
+  vulkan_dep = cc.find_library('vulkan')
   nativewindow_dep = cc.find_library('nativewindow', required: false)
 
   shared_library('wldroid-compositor',
     compositor_sources, text_input_v3_c, text_input_v3_h,
     xdg_shell_client_c, xdg_shell_client_h,
-    dependencies: [wlroots, wayland_sv, wayland_cl, xkbcommon, pixman, drm, xcb] + android_libs + [egl_dep, glesv2_dep, nativewindow_dep],
+    dependencies: [wlroots, wayland_sv, wayland_cl, xkbcommon, pixman, drm, xcb] + android_libs + [vulkan_dep, nativewindow_dep],
     c_args: ['-DWLR_USE_UNSTABLE', '-I' + wlroots_protocol_dir],
     install: true,
   )

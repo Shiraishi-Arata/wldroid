@@ -1,11 +1,8 @@
 /*
  * android_output.c — wlroots output implementation for Android
  *
- * Commit path:
- *   1. If the buffer came from our AHB allocator **and** ASurfaceControl is
- *      available, present it zero-copy via ASurfaceTransaction_setBuffer.
- *   2. Otherwise, fall back to CPU copy: wlr_buffer_begin_data_ptr_access →
- *      ANativeWindow_lock → memcpy row-by-row → ANativeWindow_unlockAndPost.
+ * Buffers must come from the AHB allocator and are presented zero-copy via
+ * ASurfaceTransaction_setBuffer. There is no CPU presentation fallback.
  *
  * Frame pacing uses a wl_event_loop timer that fires every ~16 ms (60 Hz).
  */
@@ -57,22 +54,6 @@ static const struct wlr_output_impl output_impl = {
 /* ------------------------------------------------------------------ */
 
 /**
- * Bytes per pixel for the ANativeWindow_Buffer format returned by
- * ANativeWindow_lock.  We only support 32-bpp and 16-bpp for now.
- */
-static int format_bpp(int32_t format) {
-    switch (format) {
-    case 1: /* WINDOW_FORMAT_RGBA_8888 */
-    case 2: /* WINDOW_FORMAT_RGBX_8888 */
-        return 4;
-    case 4: /* WINDOW_FORMAT_RGB_565 */
-        return 2;
-    default:
-        return 4;
-    }
-}
-
-/**
  * Present a buffer from our AHB allocator via ASurfaceTransaction (zero-copy).
  * Returns true on success, false if the path is unavailable.
  */
@@ -93,52 +74,6 @@ static bool commit_ahb_surface_control(struct android_output *output,
                                       1 /* ASURFACE_TRANSACTION_VISIBILITY_SHOW */);
     ASurfaceTransaction_apply(txn);
     ASurfaceTransaction_delete(txn);
-    return true;
-}
-
-/**
- * Present a buffer via CPU copy (ANativeWindow_lock / memcpy / unlockAndPost).
- */
-static bool commit_cpu_copy(struct android_output *output,
-                            struct wlr_buffer *buffer) {
-    void *src_data = NULL;
-    uint32_t src_fmt = 0;
-    size_t src_stride = 0;
-
-    if (!wlr_buffer_begin_data_ptr_access(buffer,
-            WLR_BUFFER_DATA_PTR_ACCESS_READ, &src_data, &src_fmt, &src_stride)) {
-        wlr_log(WLR_ERROR, "begin_data_ptr_access failed");
-        return false;
-    }
-
-    ANativeWindow_Buffer win_buf;
-    if (ANativeWindow_lock(output->native_window, &win_buf, NULL) != 0) {
-        wlr_log(WLR_ERROR, "ANativeWindow_lock failed");
-        wlr_buffer_end_data_ptr_access(buffer);
-        return false;
-    }
-
-    int bpp = format_bpp(win_buf.format);
-    if (win_buf.format != 1 /* WINDOW_FORMAT_RGBA_8888 */) {
-        wlr_log(WLR_DEBUG, "CPU blit: unexpected window format %d (bpp=%d)",
-                win_buf.format, bpp);
-    }
-    int copy_width = buffer->width < win_buf.width
-                         ? buffer->width : win_buf.width;
-    int copy_height = buffer->height < win_buf.height
-                          ? buffer->height : win_buf.height;
-    size_t row_bytes = (size_t)copy_width * bpp;
-
-    const uint8_t *src = (const uint8_t *)src_data;
-    uint8_t *dst = (uint8_t *)win_buf.bits;
-    size_t dst_stride = (size_t)win_buf.stride * bpp;
-
-    for (int y = 0; y < copy_height; y++) {
-        memcpy(dst + y * dst_stride, src + y * src_stride, row_bytes);
-    }
-
-    ANativeWindow_unlockAndPost(output->native_window);
-    wlr_buffer_end_data_ptr_access(buffer);
     return true;
 }
 
@@ -216,31 +151,22 @@ static bool output_commit(struct wlr_output *wlr_output,
 
     if (state->committed & WLR_OUTPUT_STATE_BUFFER) {
         struct wlr_buffer *buffer = state->buffer;
-        bool presented = false;
-
-        /* Try zero-copy AHB path first. */
         struct ahb_buffer *abuf = ahb_buffer_try_from_wlr(buffer);
-        if (abuf) {
-            presented = commit_ahb_surface_control(output, abuf);
+        if (!abuf || !commit_ahb_surface_control(output, abuf)) {
+            wlr_log(WLR_ERROR, "Hardware AHB presentation failed");
+            return false;
         }
 
-        /* Fallback: CPU copy via ANativeWindow_lock. */
-        if (!presented) {
-            presented = commit_cpu_copy(output, buffer);
-        }
-
-        if (presented) {
-            static int present_count = 0;
-            if (++present_count <= 5 || present_count % 60 == 0) {
-                LOGI("Buffer presented #%d: %dx%d (cpu_copy)", present_count,
-                     buffer->width, buffer->height);
-            }
+        static int present_count = 0;
+        if (++present_count <= 5 || present_count % 60 == 0) {
+            LOGI("Buffer presented #%d: %dx%d (zero_copy)", present_count,
+                 buffer->width, buffer->height);
         }
 
         struct wlr_output_event_present event = {
             .output = wlr_output,
             .commit_seq = wlr_output->commit_seq + 1,
-            .presented = presented,
+            .presented = true,
         };
         wlr_output_send_present(wlr_output, &event);
     }

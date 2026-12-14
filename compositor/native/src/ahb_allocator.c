@@ -113,7 +113,8 @@ static bool ahb_buffer_get_dmabuf(struct wlr_buffer *wlr_buffer,
     attribs->width = buf->desc.width;
     attribs->height = buf->desc.height;
     attribs->format = ahb_format_to_drm(buf->desc.format);
-    attribs->modifier = DRM_FORMAT_MOD_INVALID;
+    /* AHardwareBuffer allocations in this allocator are explicitly linear. */
+    attribs->modifier = DRM_FORMAT_MOD_LINEAR;
 
     return true;
 }

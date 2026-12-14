@@ -48,6 +48,7 @@
 
 #include <wlr/config.h>
 #include <wlr/render/vulkan.h>
+#include <wlr/render/drm_format_set.h>
 
 /* linux-dmabuf-v1 — advertised with the driver's Vulkan format set */
 #include <wlr/types/wlr_linux_dmabuf_v1.h>
@@ -603,18 +604,20 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
 
         struct wlr_linux_dmabuf_feedback_v1_tranche *tranche =
             wlr_linux_dmabuf_feedback_add_tranche(&feedback);
-        if (tranche) {
-            tranche->target_device = feedback.main_device;
+        const struct wlr_drm_format_set *driver_formats =
+            wlr_renderer_get_texture_formats(server->renderer, WLR_BUFFER_CAP_DMABUF);
+        if (!tranche || !driver_formats || driver_formats->len == 0) {
+            wlr_log(WLR_ERROR, "Android Vulkan driver has no DMA-BUF texture formats");
+            wlr_linux_dmabuf_feedback_v1_finish(&feedback);
+            goto err_renderer;
+        }
 
-            /* Formats matching drm_format_table.h — the 3 AHB-backed formats */
-            static const struct { uint32_t format; uint64_t modifier; } fmts[] = {
-                { DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_INVALID },
-                { DRM_FORMAT_XBGR8888, DRM_FORMAT_MOD_INVALID },
-                { DRM_FORMAT_RGB565,   DRM_FORMAT_MOD_INVALID },
-            };
-            for (size_t i = 0; i < sizeof(fmts)/sizeof(fmts[0]); i++) {
+        tranche->target_device = feedback.main_device;
+        for (size_t i = 0; i < driver_formats->len; ++i) {
+            const struct wlr_drm_format *format = &driver_formats->formats[i];
+            for (size_t j = 0; j < format->len; ++j) {
                 wlr_drm_format_set_add(&tranche->formats,
-                    fmts[i].format, fmts[i].modifier);
+                    format->format, format->modifiers[j]);
             }
         }
 
@@ -622,12 +625,12 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
             wlr_linux_dmabuf_v1_create(server->wl_display, 5, &feedback);
         wlr_linux_dmabuf_feedback_v1_finish(&feedback);
 
-        if (dmabuf) {
-            wlr_log(WLR_INFO, "linux-dmabuf-v1 advertised (manual feedback, "
-                     "3 formats, device 226:128)");
-        } else {
+        if (!dmabuf) {
             wlr_log(WLR_ERROR, "linux-dmabuf-v1 manual creation failed");
+            goto err_renderer;
         }
+        wlr_log(WLR_INFO, "linux-dmabuf-v1 advertised (%zu Vulkan formats, device 226:128)",
+                driver_formats->len);
     }
 
     /* ---- Allocator ---- */
