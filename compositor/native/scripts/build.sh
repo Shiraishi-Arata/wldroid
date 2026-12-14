@@ -192,7 +192,7 @@ EOF
 # If builddir was created before the native-file fix, ninja's auto-regeneration
 # will fail because the saved config doesn't include --native-file. Wipe it.
 if [ -f "$BUILD_DIR/build.ninja" ] && \
-   ! grep -q "native-file" "$BUILD_DIR/meson-private/cmd_line.txt" 2>/dev/null; then
+   ! grep -q "native_file" "$BUILD_DIR/meson-private/cmd_line.txt" 2>/dev/null; then
     echo ""
     echo "=== Wiping stale build dir (missing native file config) ==="
     rm -rf "$BUILD_DIR"
