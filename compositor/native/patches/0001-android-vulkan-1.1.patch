@@ -1,5 +1,5 @@
 diff --git a/render/vulkan/pass.c b/render/vulkan/pass.c
-index 3f662b2..65ce239 100644
+index 3f662b20..65ce239f 100644
 --- a/render/vulkan/pass.c
 +++ b/render/vulkan/pass.c
 @@ -141,6 +141,73 @@ static VkSemaphore render_pass_wait_sync_file(struct wlr_vk_render_pass *pass,
@@ -86,7 +86,7 @@ index 3f662b2..65ce239 100644
  	if (res != VK_SUCCESS) {
  		device_lost = res == VK_ERROR_DEVICE_LOST;
 diff --git a/render/vulkan/renderer.c b/render/vulkan/renderer.c
-index 1a69673..11d5b0b 100644
+index 1a696734..11d5b0b9 100644
 --- a/render/vulkan/renderer.c
 +++ b/render/vulkan/renderer.c
 @@ -2525,8 +2525,13 @@ struct wlr_renderer *wlr_vk_renderer_create_with_drm_fd(int drm_fd) {
@@ -104,8 +104,24 @@ index 1a69673..11d5b0b 100644
  
  	return vulkan_renderer_create_for_device(dev);
  }
+diff --git a/render/vulkan/texture.c b/render/vulkan/texture.c
+index 61a6040e..49b96b50 100644
+--- a/render/vulkan/texture.c
++++ b/render/vulkan/texture.c
+@@ -157,6 +157,11 @@ static bool vulkan_texture_update_from_buffer(struct wlr_texture *wlr_texture,
+ 		struct wlr_buffer *buffer, const pixman_region32_t *damage) {
+ 	struct wlr_vk_texture *texture = vulkan_get_texture(wlr_texture);
+ 
++	/* Imported DMA-BUFs must be replaced, not updated through a CPU mapping. */
++	if (texture->dmabuf_imported) {
++		return false;
++	}
++
+ 	void *data;
+ 	uint32_t format;
+ 	size_t stride;
 diff --git a/render/vulkan/vulkan.c b/render/vulkan/vulkan.c
-index 78bc259..57db896 100644
+index 78bc2594..57db8960 100644
 --- a/render/vulkan/vulkan.c
 +++ b/render/vulkan/vulkan.c
 @@ -357,7 +357,13 @@ VkPhysicalDevice vulkan_find_drm_phdev(struct wlr_vk_instance *ini, int drm_fd)
