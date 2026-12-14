@@ -7,7 +7,7 @@ project('wldroid-compositor', 'c',
 
     # ── wlroots: headless — our Android backend replaces all platform code ──
     'wlroots:backends=',
-    'wlroots:renderers=gles2',
+    'wlroots:renderers=vulkan',
     'wlroots:allocators=',
     'wlroots:session=disabled',
     'wlroots:xwayland=enabled',

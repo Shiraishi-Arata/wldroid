@@ -46,22 +46,10 @@
 #include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/util/log.h>
 
-/* wlr/config.h defines WLR_HAS_GLES2_RENDERER — must be included before the
- * GLES2 guard below so that EGL/GLES headers are pulled in when enabled. */
 #include <wlr/config.h>
+#include <wlr/render/vulkan.h>
 
-/* GLES2 GPU renderer — requires EGL + wlroots GLES2 support. */
-#if WLR_HAS_GLES2_RENDERER
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
-#include <GLES2/gl2.h>
-#include <GLES2/gl2ext.h>
-#include <wlr/render/egl.h>
-#include <wlr/render/gles2.h>
-#include "render/egl.h"  /* wlr_egl_destroy (internal wlroots header) */
-#endif
-
-/* linux-dmabuf-v1 — advertised when GLES2 renderer is active */
+/* linux-dmabuf-v1 — advertised with the driver's Vulkan format set */
 #include <wlr/types/wlr_linux_dmabuf_v1.h>
 #include <sys/sysmacros.h>    /* makedev() */
 #include <drm_fourcc.h>       /* DRM_FORMAT_*, DRM_FORMAT_MOD_INVALID */
@@ -563,65 +551,6 @@ static void android_wlr_log_callback(enum wlr_log_importance importance,
     __android_log_vprint(prio, "wlroots", fmt, args);
 }
 
-#if WLR_HAS_GLES2_RENDERER
-/**
- * Try to create a GLES2 renderer using Android's EGL.
- * Returns NULL if any step fails (caller should fall back to pixman).
- */
-static struct wlr_renderer *try_create_gles2_renderer(void) {
-    EGLDisplay egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (egl_display == EGL_NO_DISPLAY) {
-        wlr_log(WLR_DEBUG, "eglGetDisplay failed — no EGL available");
-        return NULL;
-    }
-
-    EGLint major, minor;
-    if (!eglInitialize(egl_display, &major, &minor)) {
-        wlr_log(WLR_DEBUG, "eglInitialize failed");
-        /* Don't eglTerminate — on Android, EGL_DEFAULT_DISPLAY is a
-         * singleton managed by the system runtime. Terminating it could
-         * affect other components sharing the display. */
-        return NULL;
-    }
-    wlr_log(WLR_DEBUG, "EGL %d.%d initialized", major, minor);
-
-    /* GLES2 context with no config — requires EGL_KHR_no_config_context.
-     * If the extension isn't present, eglCreateContext fails and we fall
-     * through to pixman. This is the correct behavior for devices that
-     * don't support configless contexts. */
-    EGLint ctx_attribs[] = {
-        EGL_CONTEXT_CLIENT_VERSION, 2,
-        EGL_NONE,
-    };
-    EGLContext egl_context = eglCreateContext(
-        egl_display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attribs);
-    if (egl_context == EGL_NO_CONTEXT) {
-        wlr_log(WLR_DEBUG, "eglCreateContext failed (0x%x) — "
-                 "device may lack EGL_KHR_no_config_context",
-                 eglGetError());
-        /* Don't eglTerminate — display may be shared with Android system */
-        return NULL;
-    }
-
-    struct wlr_egl *egl = wlr_egl_create_with_context(egl_display, egl_context);
-    if (!egl) {
-        wlr_log(WLR_DEBUG, "wlr_egl_create_with_context failed");
-        eglDestroyContext(egl_display, egl_context);
-        return NULL;
-    }
-
-    struct wlr_renderer *renderer = wlr_gles2_renderer_create(egl);
-    if (!renderer) {
-        wlr_log(WLR_DEBUG, "wlr_gles2_renderer_create failed");
-        wlr_egl_destroy(egl);
-        return NULL;
-    }
-
-    wlr_log(WLR_DEBUG, "GLES2 renderer created successfully");
-    return renderer;
-}
-#endif /* WLR_HAS_GLES2_RENDERER */
-
 struct compositor_server *compositor_server_create(ANativeWindow *window,
                                                    bool xwayland_enabled) {
     struct compositor_server *server = calloc(1, sizeof(*server));
@@ -653,16 +582,10 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
         goto err_display;
     }
 
-    /* ---- Renderer (GLES2 with pixman fallback) ---- */
-#if WLR_HAS_GLES2_RENDERER
-    server->renderer = try_create_gles2_renderer();
-#endif
+    /* ---- Hardware Vulkan renderer; no software or alternate-renderer fallback ---- */
+    server->renderer = wlr_vk_renderer_create_with_drm_fd(-1);
     if (!server->renderer) {
-        wlr_log(WLR_INFO, "Using pixman renderer (GLES2 not available)");
-        server->renderer = wlr_renderer_autocreate(server->backend);
-    }
-    if (!server->renderer) {
-        wlr_log(WLR_ERROR, "Failed to create any renderer");
+        wlr_log(WLR_ERROR, "Failed to create Android Vulkan renderer");
         goto err_backend;
     }
 

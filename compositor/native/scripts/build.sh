@@ -63,6 +63,19 @@ fi
 # ── Ensure Meson subproject symlinks exist (forked deps) ──
 bash "$PROJECT_ROOT/scripts/setup-meson-subprojects.sh"
 
+# Apply the Android Vulkan 1.1 compatibility patch reproducibly without
+# requiring a separate wlroots fork. Fresh clones apply it once; incremental
+# builds recognize the already-patched tree.
+VULKAN_PATCH="$PROJECT_ROOT/compositor/native/patches/0001-android-vulkan-1.1.patch"
+if git -C "$EXTERNAL_DIR/wlroots" apply --check "$VULKAN_PATCH" 2>/dev/null; then
+    git -C "$EXTERNAL_DIR/wlroots" apply "$VULKAN_PATCH"
+elif git -C "$EXTERNAL_DIR/wlroots" apply --reverse --check "$VULKAN_PATCH" 2>/dev/null; then
+    echo "Android Vulkan wlroots patch already applied"
+else
+    echo "ERROR: Android Vulkan wlroots patch does not match the pinned submodule" >&2
+    exit 1
+fi
+
 # ── Generate cross-file (NDK paths are machine-specific) ──
 CROSS_DIR="$NATIVE_DIR/builddir-cross"
 mkdir -p "$CROSS_DIR"
