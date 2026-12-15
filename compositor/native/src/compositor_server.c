@@ -569,6 +569,15 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
     setenv("WLR_SCENE_DISABLE_DIRECT_SCANOUT", "1", 1);
 
     server->native_window = window;
+    wl_list_init(&server->new_output.link);
+    wl_list_init(&server->new_xdg_toplevel.link);
+    wl_list_init(&server->new_xdg_popup.link);
+#if WLR_HAS_XWAYLAND
+    wl_list_init(&server->new_xwayland_surface.link);
+#endif
+    wl_list_init(&server->client_created.link);
+    wl_list_init(&server->output_frame.link);
+    wl_list_init(&server->output_request_state.link);
 
     /* ---- Wayland display ---- */
     server->wl_display = wl_display_create();
@@ -801,6 +810,11 @@ err_renderer:
         wlr_renderer_destroy(server->renderer);
     }
 err_backend:
+    /* new_output is registered before the renderer failure paths. */
+    if (!wl_list_empty(&server->new_output.link)) {
+        wl_list_remove(&server->new_output.link);
+        wl_list_init(&server->new_output.link);
+    }
     wlr_backend_destroy(server->backend);
 err_display:
     wl_display_destroy(server->wl_display);
