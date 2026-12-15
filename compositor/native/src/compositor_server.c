@@ -810,11 +810,26 @@ err_renderer:
         wlr_renderer_destroy(server->renderer);
     }
 err_backend:
-    /* new_output is registered before the renderer failure paths. */
-    if (!wl_list_empty(&server->new_output.link)) {
-        wl_list_remove(&server->new_output.link);
-        wl_list_init(&server->new_output.link);
+    /* Error teardown can happen after every listener was registered. */
+#if WLR_HAS_XWAYLAND
+    if (server->xwayland) {
+        wl_list_remove(&server->new_xwayland_surface.link);
+        wlr_xwayland_destroy(server->xwayland);
+        server->xwayland = NULL;
     }
+#endif
+    if (!wl_list_empty(&server->client_created.link))
+        wl_list_remove(&server->client_created.link);
+    if (!wl_list_empty(&server->new_output.link))
+        wl_list_remove(&server->new_output.link);
+    if (!wl_list_empty(&server->new_xdg_toplevel.link))
+        wl_list_remove(&server->new_xdg_toplevel.link);
+    if (!wl_list_empty(&server->new_xdg_popup.link))
+        wl_list_remove(&server->new_xdg_popup.link);
+    if (!wl_list_empty(&server->output_frame.link))
+        wl_list_remove(&server->output_frame.link);
+    if (!wl_list_empty(&server->output_request_state.link))
+        wl_list_remove(&server->output_request_state.link);
     wlr_backend_destroy(server->backend);
 err_display:
     wl_display_destroy(server->wl_display);
