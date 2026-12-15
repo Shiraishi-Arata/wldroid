@@ -156,6 +156,24 @@ static void handle_focused_surface_destroy(struct wl_listener *listener,
 /* Event dispatch (compositor thread)                                  */
 /* ------------------------------------------------------------------ */
 
+void input_handler_notify_key(struct compositor_server *server,
+                              struct wlr_keyboard_key_event *event) {
+    if (!server || !server->keyboard || !server->seat) return;
+
+    struct wlr_keyboard_modifiers previous_modifiers = server->keyboard->modifiers;
+    wlr_keyboard_notify_key(server->keyboard, event);
+    wlr_seat_keyboard_notify_key(server->seat, event->time_msec,
+                                 event->keycode, event->state);
+
+    const struct wlr_keyboard_modifiers *modifiers = &server->keyboard->modifiers;
+    if (previous_modifiers.depressed != modifiers->depressed ||
+            previous_modifiers.latched != modifiers->latched ||
+            previous_modifiers.locked != modifiers->locked ||
+            previous_modifiers.group != modifiers->group) {
+        wlr_seat_keyboard_notify_modifiers(server->seat, modifiers);
+    }
+}
+
 /* Forward declaration */
 static struct wlr_surface *find_touch_redirect_surface(struct compositor_server *server);
 static void dispatch_key(struct compositor_server *server,
@@ -194,30 +212,13 @@ static void dispatch_key(struct compositor_server *server,
     uint32_t wl_state = ev->key.pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
                                         : WL_KEYBOARD_KEY_STATE_RELEASED;
 
-    /* Update keyboard internal state (keycodes, xkb, modifiers). */
-    struct wlr_keyboard_modifiers previous_modifiers = server->keyboard->modifiers;
     struct wlr_keyboard_key_event key_event = {
         .time_msec = ev->timestamp_msec,
         .keycode = ev->key.linux_keycode,
         .update_state = true,
         .state = wl_state,
     };
-    wlr_keyboard_notify_key(server->keyboard, &key_event);
-
-    /* Forward the key event to the focused client. wlr_keyboard_notify_key
-     * only updates internal keyboard state — it does not send wl_keyboard.key
-     * to clients. The seat's notify_key dispatches through the grab interface
-     * and ultimately calls wl_keyboard_send_key on the focused surface. */
-    wlr_seat_keyboard_notify_key(server->seat, ev->timestamp_msec,
-                                  ev->key.linux_keycode, wl_state);
-
-    const struct wlr_keyboard_modifiers *modifiers = &server->keyboard->modifiers;
-    if (previous_modifiers.depressed != modifiers->depressed ||
-            previous_modifiers.latched != modifiers->latched ||
-            previous_modifiers.locked != modifiers->locked ||
-            previous_modifiers.group != modifiers->group) {
-        wlr_seat_keyboard_notify_modifiers(server->seat, modifiers);
-    }
+    input_handler_notify_key(server, &key_event);
 
 }
 

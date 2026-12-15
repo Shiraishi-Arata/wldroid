@@ -10,6 +10,11 @@
 #include <stdint.h>
 
 struct compositor_server; /* forward decl */
+struct wlr_keyboard_key_event;
+
+/* Forward a key and any resulting modifier change on the compositor thread. */
+void input_handler_notify_key(struct compositor_server *server,
+                              struct wlr_keyboard_key_event *event);
 
 /**
  * Initialise input handling: creates pipe, fd event source, xkb keyboard.

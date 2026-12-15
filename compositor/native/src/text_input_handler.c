@@ -32,6 +32,7 @@
 
 #include "text-input-unstable-v3-server-protocol.h"
 #include "compositor_server.h"
+#include "input_handler.h"
 #include "text_input_handler.h"
 
 #define LOG_TAG "TextInput"
@@ -146,11 +147,7 @@ static void ensure_keyboard_focus(struct compositor_server *server) {
 
 static void notify_synthetic_key(struct compositor_server *server,
                                  struct wlr_keyboard_key_event *ev) {
-    wlr_keyboard_notify_key(server->keyboard, ev);
-    if (server->seat) {
-        wlr_seat_keyboard_notify_key(server->seat, ev->time_msec,
-                                     ev->keycode, ev->state);
-    }
+    input_handler_notify_key(server, ev);
 }
 
 static void emit_synthetic_keys(struct compositor_server *server,
