@@ -671,6 +671,7 @@ static int on_command_event(int fd, uint32_t mask, void *data) {
     wl_list_init(&commands);
     pthread_mutex_lock(&handler->command_mutex);
     wl_list_insert_list(&commands, &handler->commands);
+    wl_list_init(&handler->commands);
     pthread_mutex_unlock(&handler->command_mutex);
 
     struct clipboard_command *command, *tmp;

@@ -89,10 +89,9 @@ static int frame_timer_handler(void *data) {
              timer_count, output->wlr_output.enabled,
              output->wlr_output.frame_pending);
     }
-    /* Arm the next deadline before doing render work. Rearming after the
-     * commit would make every interval frame_delay_ms + render time. */
-    wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
     wlr_output_send_frame(&output->wlr_output);
+    /* Always re-arm, even when no frame listener runs. */
+    wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
     return 0;
 }
 
@@ -167,6 +166,7 @@ static bool output_commit(struct wlr_output *wlr_output,
         wlr_output_send_present(wlr_output, &event);
     }
 
+    wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
     return true;
 }
 
