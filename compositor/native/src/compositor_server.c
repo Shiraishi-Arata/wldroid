@@ -37,6 +37,7 @@
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
@@ -713,6 +714,7 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
         wlr_compositor_create(server->wl_display, 5, server->renderer);
     wlr_subcompositor_create(server->wl_display);
     wlr_data_device_manager_create(server->wl_display);
+    wlr_data_control_manager_v1_create(server->wl_display);
     wlr_viewporter_create(server->wl_display);
     wlr_xdg_decoration_manager_v1_create(server->wl_display);
     wlr_fractional_scale_manager_v1_create(server->wl_display, 1);
