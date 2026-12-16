@@ -22,6 +22,8 @@
 struct wlr_xwayland;
 #endif
 
+struct clipboard_handler;
+
 struct compositor_server {
     struct wl_display *wl_display;
     struct wlr_backend *backend;
@@ -54,6 +56,10 @@ struct compositor_server {
     struct wlr_keyboard *keyboard;
     int input_pipe[2];               /* [0]=read, [1]=write */
     struct wl_event_source *input_event_source;
+    int pointer_lock_pipe[2];        /* [0]=read (Android), [1]=write (compositor) */
+
+    /* Bidirectional Android/Wayland text clipboard synchronization. */
+    struct clipboard_handler *clipboard;
 
     /* Text input / IME (created/destroyed by text_input_handler) */
     struct wl_global *text_input_manager;

@@ -20,9 +20,12 @@
 #include <wayland-server-core.h>
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/types/wlr_keyboard.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/util/log.h>
+#include <wlr/util/region.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include "compositor_server.h"
@@ -59,7 +62,7 @@ struct input_event {
     union {
         struct { uint32_t linux_keycode; int pressed; } key;
         struct { int32_t id; double x, y; } touch;
-        struct { double x, y; } pointer_motion;
+        struct { double x, y, dx, dy; } pointer_motion;
         struct { uint32_t button; int pressed; } pointer_button;
         struct { double dx, dy; } pointer_scroll;
     };
@@ -142,12 +145,82 @@ static struct wlr_surface *surface_at(struct compositor_server *server,
 
 static struct wlr_surface *focused_surface = NULL;
 static struct wl_listener focused_surface_destroy_listener;
+static struct wlr_relative_pointer_manager_v1 *relative_pointer_manager;
+static struct wlr_pointer_constraints_v1 *pointer_constraints;
+static struct compositor_server *input_server;
+static struct wlr_pointer_constraint_v1 *active_constraint;
+static struct wl_listener new_constraint_listener;
+static struct wl_listener active_constraint_destroy_listener;
+
+static void notify_pointer_lock(bool locked) {
+    if (!input_server || input_server->pointer_lock_pipe[1] < 0) return;
+    char value = locked ? 1 : 0;
+    (void)write(input_server->pointer_lock_pipe[1], &value, 1);
+}
+
+static void clear_active_constraint(void) {
+    if (!active_constraint) return;
+    active_constraint = NULL;
+    wl_list_remove(&active_constraint_destroy_listener.link);
+    wl_list_init(&active_constraint_destroy_listener.link);
+}
+
+static void handle_active_constraint_destroy(struct wl_listener *listener,
+                                              void *data) {
+    (void)listener;
+    struct wlr_pointer_constraint_v1 *constraint = data;
+    bool was_locked = constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
+    clear_active_constraint();
+    if (was_locked) notify_pointer_lock(false);
+}
+
+static void deactivate_active_constraint(void) {
+    struct wlr_pointer_constraint_v1 *constraint = active_constraint;
+    bool was_locked = constraint &&
+        constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
+    clear_active_constraint();
+    if (constraint) {
+        wlr_pointer_constraint_v1_send_deactivated(constraint);
+        if (was_locked) notify_pointer_lock(false);
+    }
+}
+
+static void activate_constraint(struct wlr_pointer_constraint_v1 *constraint) {
+    if (active_constraint == constraint) return;
+    deactivate_active_constraint();
+    active_constraint = constraint;
+    active_constraint_destroy_listener.notify = handle_active_constraint_destroy;
+    wl_signal_add(&constraint->events.destroy, &active_constraint_destroy_listener);
+    wlr_pointer_constraint_v1_send_activated(constraint);
+    if (constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED)
+        notify_pointer_lock(true);
+}
+
+static void update_pointer_constraint(struct compositor_server *server) {
+    struct wlr_pointer_constraint_v1 *constraint = NULL;
+    if (focused_surface && pointer_constraints) {
+        constraint = wlr_pointer_constraints_v1_constraint_for_surface(
+            pointer_constraints, focused_surface, server->seat);
+    }
+    if (constraint)
+        activate_constraint(constraint);
+    else
+        deactivate_active_constraint();
+}
+
+static void handle_new_constraint(struct wl_listener *listener, void *data) {
+    (void)listener;
+    struct wlr_pointer_constraint_v1 *constraint = data;
+    if (constraint->surface == focused_surface)
+        activate_constraint(constraint);
+}
 
 static void handle_focused_surface_destroy(struct wl_listener *listener,
                                            void *data) {
     (void)listener;
     (void)data;
     focused_surface = NULL;
+    deactivate_active_constraint();
     wl_list_remove(&focused_surface_destroy_listener.link);
     wl_list_init(&focused_surface_destroy_listener.link);
 }
@@ -315,8 +388,29 @@ static void dispatch_touch_cancel(struct compositor_server *server,
     wlr_seat_touch_notify_frame(server->seat);
 }
 
+static void notify_relative_motion(struct compositor_server *server,
+                                   const struct input_event *ev) {
+    double dx = ev->pointer_motion.dx;
+    double dy = ev->pointer_motion.dy;
+    if (!relative_pointer_manager || (dx == 0.0 && dy == 0.0)) return;
+    wlr_relative_pointer_manager_v1_send_relative_motion(
+        relative_pointer_manager, server->seat,
+        (uint64_t)ev->timestamp_msec * 1000, dx, dy, dx, dy);
+}
+
 static void dispatch_pointer_motion(struct compositor_server *server,
                                     const struct input_event *ev) {
+    double dx = ev->pointer_motion.dx;
+    double dy = ev->pointer_motion.dy;
+
+    /* A locked pointer keeps its position; only relative deltas advance. */
+    if (active_constraint &&
+            active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+        notify_relative_motion(server, ev);
+        wlr_seat_pointer_notify_frame(server->seat);
+        return;
+    }
+
     double sx, sy;
     struct wlr_surface *surface =
         surface_at(server, ev->pointer_motion.x, ev->pointer_motion.y,
@@ -336,8 +430,28 @@ static void dispatch_pointer_motion(struct compositor_server *server,
             wl_signal_add(&surface->events.destroy,
                           &focused_surface_destroy_listener);
         }
+        update_pointer_constraint(server);
     }
 
+    if (active_constraint &&
+            active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+        notify_relative_motion(server, ev);
+        wlr_seat_pointer_notify_frame(server->seat);
+        return;
+    }
+
+    if (surface && active_constraint &&
+            active_constraint->type == WLR_POINTER_CONSTRAINT_V1_CONFINED &&
+            pixman_region32_not_empty(&active_constraint->current.region)) {
+        double confined_x, confined_y;
+        if (wlr_region_confine(&active_constraint->current.region,
+                    sx - dx, sy - dy, sx, sy, &confined_x, &confined_y)) {
+            sx = confined_x;
+            sy = confined_y;
+        }
+    }
+
+    notify_relative_motion(server, ev);
     if (surface) {
         wlr_seat_pointer_notify_motion(server->seat, ev->timestamp_msec,
                                        sx, sy);
@@ -434,6 +548,23 @@ static const struct wlr_keyboard_impl keyboard_impl = { 0 };
 /* ------------------------------------------------------------------ */
 
 int input_handler_init(struct compositor_server *server) {
+    input_server = server;
+    server->input_pipe[0] = server->input_pipe[1] = -1;
+    server->pointer_lock_pipe[0] = server->pointer_lock_pipe[1] = -1;
+    focused_surface = NULL;
+    wl_list_init(&focused_surface_destroy_listener.link);
+    active_constraint = NULL;
+    wl_list_init(&active_constraint_destroy_listener.link);
+    wl_list_init(&new_constraint_listener.link);
+
+    relative_pointer_manager =
+        wlr_relative_pointer_manager_v1_create(server->wl_display);
+    pointer_constraints = wlr_pointer_constraints_v1_create(server->wl_display);
+    if (!relative_pointer_manager || !pointer_constraints) {
+        wlr_log(WLR_ERROR, "input_handler: relative pointer setup failed");
+        return -1;
+    }
+
     /* ---- Pipe ---- */
     if (pipe2(server->input_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
         wlr_log(WLR_ERROR, "input_handler: pipe2 failed");
@@ -491,14 +622,24 @@ int input_handler_init(struct compositor_server *server) {
     /* Reset ring buffer state. */
     __atomic_store_n(&ring_head, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&ring_tail, 0, __ATOMIC_RELAXED);
-    focused_surface = NULL;
-    wl_list_init(&focused_surface_destroy_listener.link);
+    new_constraint_listener.notify = handle_new_constraint;
+    wl_signal_add(&pointer_constraints->events.new_constraint,
+                  &new_constraint_listener);
+
+    if (pipe2(server->pointer_lock_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        wlr_log(WLR_ERROR, "input_handler: pointer lock pipe2 failed");
+        input_handler_destroy(server);
+        return -1;
+    }
 
     wlr_log(WLR_INFO, "Input handler initialised (keyboard + pointer + touch)");
     return 0;
 }
 
 void input_handler_destroy(struct compositor_server *server) {
+    deactivate_active_constraint();
+    wl_list_remove(&new_constraint_listener.link);
+    wl_list_init(&new_constraint_listener.link);
     if (server->input_event_source) {
         wl_event_source_remove(server->input_event_source);
         server->input_event_source = NULL;
@@ -511,6 +652,14 @@ void input_handler_destroy(struct compositor_server *server) {
         close(server->input_pipe[1]);
         server->input_pipe[1] = -1;
     }
+    if (server->pointer_lock_pipe[0] >= 0) {
+        close(server->pointer_lock_pipe[0]);
+        server->pointer_lock_pipe[0] = -1;
+    }
+    if (server->pointer_lock_pipe[1] >= 0) {
+        close(server->pointer_lock_pipe[1]);
+        server->pointer_lock_pipe[1] = -1;
+    }
     if (server->keyboard) {
         wlr_keyboard_finish(server->keyboard);
         free(server->keyboard);
@@ -519,6 +668,13 @@ void input_handler_destroy(struct compositor_server *server) {
     wl_list_remove(&focused_surface_destroy_listener.link);
     wl_list_init(&focused_surface_destroy_listener.link);
     focused_surface = NULL;
+    relative_pointer_manager = NULL;
+    pointer_constraints = NULL;
+    input_server = NULL;
+}
+
+int input_handler_get_pointer_lock_pipe_fd(struct compositor_server *server) {
+    return server ? server->pointer_lock_pipe[0] : -1;
 }
 
 /* ---- Thread-safe send functions ---- */
@@ -616,6 +772,7 @@ void input_handler_send_touch_cancel(struct compositor_server *server,
 
 void input_handler_send_pointer_motion(struct compositor_server *server,
                                        double x, double y,
+                                       double dx, double dy,
                                        uint32_t timestamp_msec) {
     struct input_event *ev = ring_reserve();
     if (!ev) {
@@ -626,6 +783,8 @@ void input_handler_send_pointer_motion(struct compositor_server *server,
     ev->timestamp_msec = timestamp_msec;
     ev->pointer_motion.x = x;
     ev->pointer_motion.y = y;
+    ev->pointer_motion.dx = dx;
+    ev->pointer_motion.dy = dy;
     ring_commit();
     wake_compositor(server);
 }

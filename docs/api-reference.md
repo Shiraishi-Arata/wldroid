@@ -34,9 +34,10 @@ class CompositorServer {
     // Input events
     external fun nativeSendTouchEvent(id: Int, action: Int, x: Float, y: Float, timestampMs: Long)
     external fun nativeSendKeyEvent(androidKeyCode: Int, action: Int, timestampMs: Long)
-    external fun nativeSendPointerMotion(x: Float, y: Float, timestampMs: Long)
+    external fun nativeSendPointerMotion(x: Float, y: Float, dx: Float, dy: Float, timestampMs: Long)
     external fun nativeSendPointerButton(button: Int, action: Int, timestampMs: Long)
     external fun nativeSendPointerScroll(dx: Float, dy: Float, timestampMs: Long)
+    external fun nativeGetPointerLockPipeFd(): Int
 
     // IME (Input Method Editor)
     external fun nativeCommitText(text: String)
@@ -147,9 +148,10 @@ class CompositorInput(server: CompositorServer) {
     fun sendKeyEvent(androidKeyCode: Int, action: Int, timestampMs: Long)
 
     // Pointer/Mouse
-    fun sendPointerMotion(x: Float, y: Float, timestampMs: Long)
+    fun sendPointerMotion(x: Float, y: Float, dx: Float, dy: Float, timestampMs: Long)
     fun sendPointerButton(button: Int, action: Int, timestampMs: Long)
     fun sendPointerScroll(dx: Float, dy: Float, timestampMs: Long)
+    fun getPointerLockPipeFd(): Int
 
     // IME
     fun commitText(text: String)

@@ -61,6 +61,7 @@ compositor_sources = files(
   'ahb_registry.c',
   'ahb_registry_receiver.c',
   'compositor_server.c',
+  'clipboard_handler.c',
   'input_handler.c',
   'text_input_handler.c',
   'jni_bridge.c',

@@ -12,8 +12,8 @@ class CompositorInput(private val server: CompositorServer) {
         server.nativeSendKeyEvent(androidKeyCode, action, timestampMs)
     }
 
-    fun sendPointerMotion(x: Float, y: Float, timestampMs: Long) {
-        server.nativeSendPointerMotion(x, y, timestampMs)
+    fun sendPointerMotion(x: Float, y: Float, dx: Float, dy: Float, timestampMs: Long) {
+        server.nativeSendPointerMotion(x, y, dx, dy, timestampMs)
     }
 
     fun sendPointerButton(button: Int, action: Int, timestampMs: Long) {
@@ -23,6 +23,8 @@ class CompositorInput(private val server: CompositorServer) {
     fun sendPointerScroll(dx: Float, dy: Float, timestampMs: Long) {
         server.nativeSendPointerScroll(dx, dy, timestampMs)
     }
+
+    fun getPointerLockPipeFd(): Int = server.nativeGetPointerLockPipeFd()
 
     fun commitText(text: String) {
         server.nativeCommitText(text)

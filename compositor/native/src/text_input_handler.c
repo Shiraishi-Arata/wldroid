@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <android/log.h>
 
 #include <wayland-server-core.h>
@@ -150,6 +151,114 @@ static void notify_synthetic_key(struct compositor_server *server,
     input_handler_notify_key(server, ev);
 }
 
+/* Pick a keycode which is not currently held. Input events are dispatched on
+ * the compositor thread, so a real key event cannot interleave with the
+ * temporary keymap used below. */
+static xkb_keycode_t select_unicode_keycode(struct wlr_keyboard *kb) {
+    for (xkb_keycode_t keycode = 255; keycode >= 8; keycode--) {
+        bool pressed = false;
+        for (size_t i = 0; i < kb->num_keycodes; i++) {
+            if (kb->keycodes[i] + 8 == keycode) {
+                pressed = true;
+                break;
+            }
+        }
+        if (!pressed) return keycode;
+    }
+    return 0;
+}
+
+/* wl_keyboard.key carries a keycode, not text. Temporarily map an unused
+ * keycode to the Unicode keysym so keyboard-only clients can derive the
+ * requested character through their normal XKB path. */
+static bool emit_unicode_key(struct compositor_server *server,
+                             struct xkb_context *context,
+                             uint32_t codepoint, uint32_t *timestamp) {
+    struct wlr_keyboard *kb = server->keyboard;
+    if (!context || !kb->keymap || codepoint > 0x10FFFF ||
+        (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+        return false;
+    }
+
+    xkb_keycode_t keycode = select_unicode_keycode(kb);
+    if (keycode == 0) return false;
+
+    char keymap_string[1024];
+    int length = snprintf(keymap_string, sizeof(keymap_string),
+        "xkb_keymap {\n"
+        "  xkb_keycodes \"unicode\" {\n"
+        "    minimum = 8;\n"
+        "    maximum = 255;\n"
+        "    <I%03u> = %u;\n"
+        "  };\n"
+        "  xkb_types \"unicode\" {\n"
+        "    type \"ONE_LEVEL\" {\n"
+        "      modifiers = None;\n"
+        "      map[None] = Level1;\n"
+        "      level_name[Level1] = \"Any\";\n"
+        "    };\n"
+        "  };\n"
+        "  xkb_compatibility \"unicode\" {\n"
+        "    interpret Any + Any {\n"
+        "      action = NoAction();\n"
+        "    };\n"
+        "  };\n"
+        "  xkb_symbols \"unicode\" {\n"
+        "    key <I%03u> {\n"
+        "      type = \"ONE_LEVEL\",\n"
+        "      symbols[Group1] = [ 0x%08X ]\n"
+        "    };\n"
+        "  };\n"
+        "};\n",
+        (unsigned int)keycode, (unsigned int)keycode,
+        (unsigned int)keycode, 0x01000000u | codepoint);
+    if (length < 0 || (size_t)length >= sizeof(keymap_string)) return false;
+
+    struct xkb_keymap *unicode_keymap = xkb_keymap_new_from_string(
+        context, keymap_string, XKB_KEYMAP_FORMAT_TEXT_V1,
+        XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!unicode_keymap) {
+        LOGW("Failed to compile Unicode keymap for U+%04X", codepoint);
+        return false;
+    }
+
+    struct xkb_keymap *original_keymap = xkb_keymap_ref(kb->keymap);
+    struct wlr_keyboard_modifiers original_modifiers = kb->modifiers;
+    if (!wlr_keyboard_set_keymap(kb, unicode_keymap)) {
+        LOGW("Failed to install Unicode keymap for U+%04X", codepoint);
+        xkb_keymap_unref(original_keymap);
+        xkb_keymap_unref(unicode_keymap);
+        return false;
+    }
+    xkb_keymap_unref(unicode_keymap);
+
+    struct wlr_keyboard_key_event ev = {
+        .time_msec = (*timestamp)++,
+        .keycode = keycode - 8,
+        .state = WL_KEYBOARD_KEY_STATE_PRESSED,
+        .update_state = true,
+    };
+    notify_synthetic_key(server, &ev);
+    ev.state = WL_KEYBOARD_KEY_STATE_RELEASED;
+    ev.time_msec = (*timestamp)++;
+    notify_synthetic_key(server, &ev);
+
+    if (!wlr_keyboard_set_keymap(kb, original_keymap)) {
+        LOGW("Failed to restore keymap after U+%04X", codepoint);
+        xkb_keymap_unref(original_keymap);
+        return false;
+    }
+    xkb_keymap_unref(original_keymap);
+
+    /* Changing keymaps rebuilds xkb_state and drops latched/locked state.
+     * Restore the complete state and mirror it to the seat client. */
+    wlr_keyboard_notify_modifiers(kb, original_modifiers.depressed,
+        original_modifiers.latched, original_modifiers.locked,
+        original_modifiers.group);
+    wlr_seat_keyboard_notify_modifiers(server->seat, &kb->modifiers);
+    return true;
+}
+
 static void emit_synthetic_keys(struct compositor_server *server,
                                  const char *text) {
     if (!server->keyboard) return;
@@ -157,6 +266,7 @@ static void emit_synthetic_keys(struct compositor_server *server,
     if (!ascii_table_built) build_ascii_table(server->keyboard);
 
     uint32_t timestamp = 0;
+    struct xkb_context *unicode_context = NULL;
 
     const char *p = text;
     while (*p) {
@@ -187,8 +297,12 @@ static void emit_synthetic_keys(struct compositor_server *server,
         }
         p += bytes;
 
-        if (codepoint == 0 || codepoint >= ASCII_MAX) {
-            LOGD("Skipping non-ASCII codepoint U+%04X", codepoint);
+        if (codepoint == 0) continue;
+        if (codepoint >= ASCII_MAX) {
+            if (!unicode_context)
+                unicode_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+            if (!emit_unicode_key(server, unicode_context, codepoint, &timestamp))
+                LOGW("Failed to emit Unicode codepoint U+%04X", codepoint);
             continue;
         }
 
@@ -229,6 +343,7 @@ static void emit_synthetic_keys(struct compositor_server *server,
             notify_synthetic_key(server, &ev);
         }
     }
+    if (unicode_context) xkb_context_unref(unicode_context);
 }
 
 /* ------------------------------------------------------------------ */

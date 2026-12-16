@@ -445,12 +445,12 @@ private class CompositorSurfaceView(
         return when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE -> {
                 val point = mapEventToGuest(event, 0)
-                input.sendPointerMotion(point.x, point.y, event.eventTime)
+                input.sendPointerMotion(point.x, point.y, 0f, 0f, event.eventTime)
                 true
             }
             MotionEvent.ACTION_SCROLL -> {
                 val point = mapEventToGuest(event, 0)
-                input.sendPointerMotion(point.x, point.y, event.eventTime)
+                input.sendPointerMotion(point.x, point.y, 0f, 0f, event.eventTime)
                 val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
                 val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
                 input.sendPointerScroll(hScroll, vScroll, event.eventTime)
@@ -623,7 +623,7 @@ private class CompositorSurfaceView(
 
     private fun handlePointerEvent(event: MotionEvent) {
         val point = mapEventToGuest(event, 0)
-        input.sendPointerMotion(point.x, point.y, event.eventTime)
+        input.sendPointerMotion(point.x, point.y, 0f, 0f, event.eventTime)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {

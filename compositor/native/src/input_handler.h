@@ -52,6 +52,7 @@ void input_handler_send_touch_cancel(struct compositor_server *server,
 
 void input_handler_send_pointer_motion(struct compositor_server *server,
                                        double x, double y,
+                                       double dx, double dy,
                                        uint32_t timestamp_msec);
 
 void input_handler_send_pointer_button(struct compositor_server *server,
@@ -61,5 +62,7 @@ void input_handler_send_pointer_button(struct compositor_server *server,
 void input_handler_send_pointer_scroll(struct compositor_server *server,
                                        double dx, double dy,
                                        uint32_t timestamp_msec);
+
+int input_handler_get_pointer_lock_pipe_fd(struct compositor_server *server);
 
 #endif /* INPUT_HANDLER_H */

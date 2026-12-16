@@ -15,7 +15,7 @@
  *   nativeResumeCompositor(Surface)
  *   nativeSendTouchEvent(int, int, float, float, long)
  *   nativeSendKeyEvent(int, int, long)
- *   nativeSendPointerMotion(float, float, long)
+ *   nativeSendPointerMotion(float, float, float, float, long)
  *   nativeSendPointerButton(int, int, long)
  *   nativeSendPointerScroll(float, float, long)
  *   nativeCommitText(String)
@@ -25,6 +25,9 @@
  *   nativeImeHidden()
  *   nativeGetImePipeFd() → int
  *   nativeHasActiveTextInput() → boolean
+ *   nativeSetClipboardEnabled(boolean)
+ *   nativeSetClipboardText(byte[])
+ *   nativeGetClipboardPipeFd() → int
  *   nativeStartTestClient()
  *
  * The compositor event loop runs on a dedicated pthread so it never blocks
@@ -42,6 +45,7 @@
 #include <android/native_window_jni.h>
 
 #include "compositor_server.h"
+#include "clipboard_handler.h"
 #include "input_handler.h"
 #include "text_input_handler.h"
 #include "test_client.h"
@@ -313,6 +317,7 @@ static void native_send_key_event(JNIEnv *env, jobject thiz,
 
 static void native_send_pointer_motion(JNIEnv *env, jobject thiz,
                                        jfloat x, jfloat y,
+                                       jfloat dx, jfloat dy,
                                        jlong timestampMs) {
     (void)env; (void)thiz;
     pthread_mutex_lock(&g_server_mutex);
@@ -322,6 +327,7 @@ static void native_send_pointer_motion(JNIEnv *env, jobject thiz,
     }
     input_handler_send_pointer_motion(g_server,
                                       (double)x, (double)y,
+                                      (double)dx, (double)dy,
                                       (uint32_t)timestampMs);
     pthread_mutex_unlock(&g_server_mutex);
 }
@@ -356,6 +362,16 @@ static void native_send_pointer_scroll(JNIEnv *env, jobject thiz,
                                       (double)dx, (double)dy,
                                       (uint32_t)timestampMs);
     pthread_mutex_unlock(&g_server_mutex);
+}
+
+static jint native_get_pointer_lock_pipe_fd(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    pthread_mutex_lock(&g_server_mutex);
+    jint fd = g_server
+        ? input_handler_get_pointer_lock_pipe_fd(g_server) : -1;
+    pthread_mutex_unlock(&g_server_mutex);
+    return fd;
 }
 
 /* ------------------------------------------------------------------ */
@@ -445,6 +461,63 @@ static jboolean native_has_active_text_input(JNIEnv *env, jobject thiz) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Clipboard                                                           */
+/* ------------------------------------------------------------------ */
+
+static void native_set_clipboard_enabled(JNIEnv *env, jobject thiz,
+                                         jboolean enabled) {
+    (void)env;
+    (void)thiz;
+    pthread_mutex_lock(&g_server_mutex);
+    if (g_server && g_server->clipboard &&
+            clipboard_handler_set_enabled(g_server->clipboard,
+                enabled == JNI_TRUE) < 0) {
+        LOGE("Failed to queue clipboard enabled state");
+    }
+    pthread_mutex_unlock(&g_server_mutex);
+}
+
+static void native_set_clipboard_text(JNIEnv *env, jobject thiz,
+                                      jbyteArray text) {
+    (void)thiz;
+    if (!text) return;
+
+    jsize length = (*env)->GetArrayLength(env, text);
+    void *data = malloc(length > 0 ? (size_t)length : 1);
+    if (!data) {
+        LOGE("Failed to allocate clipboard buffer");
+        return;
+    }
+    (*env)->GetByteArrayRegion(env, text, 0, length, data);
+    if ((*env)->ExceptionCheck(env)) {
+        free(data);
+        return;
+    }
+
+    pthread_mutex_lock(&g_server_mutex);
+    if (g_server && g_server->clipboard) {
+        /* Ownership transfers to the compositor's producer queue. */
+        if (clipboard_handler_set_android_text(g_server->clipboard,
+                data, (size_t)length) < 0) {
+            LOGE("Failed to queue Android clipboard text");
+        }
+        data = NULL;
+    }
+    pthread_mutex_unlock(&g_server_mutex);
+    free(data);
+}
+
+static jint native_get_clipboard_pipe_fd(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    pthread_mutex_lock(&g_server_mutex);
+    jint fd = g_server && g_server->clipboard
+        ? clipboard_handler_get_android_pipe_fd(g_server->clipboard) : -1;
+    pthread_mutex_unlock(&g_server_mutex);
+    return fd;
+}
+
+/* ------------------------------------------------------------------ */
 /* Test client                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -527,12 +600,14 @@ static const JNINativeMethod g_methods[] = {
                                 (void *)native_send_touch_event},
     {"nativeSendKeyEvent",     "(IIJ)V",
                                 (void *)native_send_key_event},
-    {"nativeSendPointerMotion","(FFJ)V",
+    {"nativeSendPointerMotion","(FFFFJ)V",
                                 (void *)native_send_pointer_motion},
     {"nativeSendPointerButton","(IIJ)V",
                                 (void *)native_send_pointer_button},
     {"nativeSendPointerScroll","(FFJ)V",
                                 (void *)native_send_pointer_scroll},
+    {"nativeGetPointerLockPipeFd", "()I",
+                                (void *)native_get_pointer_lock_pipe_fd},
 
     /* IME */
     {"nativeCommitText",       "(Ljava/lang/String;)V",
@@ -549,6 +624,14 @@ static const JNINativeMethod g_methods[] = {
                                 (void *)native_get_ime_pipe_fd},
     {"nativeHasActiveTextInput", "()Z",
                                 (void *)native_has_active_text_input},
+
+    /* Clipboard */
+    {"nativeSetClipboardEnabled", "(Z)V",
+                                (void *)native_set_clipboard_enabled},
+    {"nativeSetClipboardText",   "([B)V",
+                                (void *)native_set_clipboard_text},
+    {"nativeGetClipboardPipeFd", "()I",
+                                (void *)native_get_clipboard_pipe_fd},
 
     /* Test */
     {"nativeStartTestClient",  "()V",

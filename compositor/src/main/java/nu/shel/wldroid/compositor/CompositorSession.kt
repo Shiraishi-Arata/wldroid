@@ -203,6 +203,7 @@ class CompositorSession(private val config: CompositorConfig) {
         server.nativeStartTestClient()
     }
 
-    // Input forwarding (delegates to server)
+    // Input and clipboard forwarding (delegate to server)
     val input: CompositorInput = CompositorInput(server)
+    val clipboard: CompositorClipboard = CompositorClipboard(server)
 }

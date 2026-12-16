@@ -26,9 +26,10 @@ class CompositorServer {
     // Input
     external fun nativeSendTouchEvent(id: Int, action: Int, x: Float, y: Float, timestampMs: Long)
     external fun nativeSendKeyEvent(androidKeyCode: Int, action: Int, timestampMs: Long)
-    external fun nativeSendPointerMotion(x: Float, y: Float, timestampMs: Long)
+    external fun nativeSendPointerMotion(x: Float, y: Float, dx: Float, dy: Float, timestampMs: Long)
     external fun nativeSendPointerButton(button: Int, action: Int, timestampMs: Long)
     external fun nativeSendPointerScroll(dx: Float, dy: Float, timestampMs: Long)
+    external fun nativeGetPointerLockPipeFd(): Int
 
     // IME
     external fun nativeCommitText(text: String)
@@ -38,6 +39,11 @@ class CompositorServer {
     external fun nativeImeHidden()
     external fun nativeGetImePipeFd(): Int
     external fun nativeHasActiveTextInput(): Boolean
+
+    // Clipboard
+    external fun nativeSetClipboardEnabled(enabled: Boolean)
+    external fun nativeSetClipboardText(text: ByteArray)
+    external fun nativeGetClipboardPipeFd(): Int
 
     // Test
     external fun nativeStartTestClient()

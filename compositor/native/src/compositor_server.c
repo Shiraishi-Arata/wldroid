@@ -61,6 +61,7 @@
 #include "android_output.h"
 #include "ahb_allocator.h"
 #include "compositor_server.h"
+#include "clipboard_handler.h"
 #include "input_handler.h"
 #include "text_input_handler.h"
 
@@ -724,6 +725,13 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
     server->xdg_shell = wlr_xdg_shell_create(server->wl_display, 3);
     server->seat = wlr_seat_create(server->wl_display, "seat0");
 
+    /* Clipboard requests are accepted even when Android sync is disabled. */
+    server->clipboard = clipboard_handler_create(server);
+    if (!server->clipboard) {
+        wlr_log(WLR_ERROR, "clipboard_handler_create failed");
+        goto err_alloc;
+    }
+
     server->new_xdg_toplevel.notify = on_new_xdg_toplevel;
     wl_signal_add(&server->xdg_shell->events.new_toplevel,
                   &server->new_xdg_toplevel);
@@ -810,6 +818,10 @@ err_renderer:
         wlr_renderer_destroy(server->renderer);
     }
 err_backend:
+    if (server->clipboard) {
+        clipboard_handler_destroy(server->clipboard);
+        server->clipboard = NULL;
+    }
     /* Error teardown can happen after every listener was registered. */
 #if WLR_HAS_XWAYLAND
     if (server->xwayland) {
@@ -856,6 +868,10 @@ void compositor_server_destroy(struct compositor_server *server) {
     }
 
     /* Tear down in reverse creation order. */
+    if (server->clipboard) {
+        clipboard_handler_destroy(server->clipboard);
+        server->clipboard = NULL;
+    }
 #if WLR_HAS_XWAYLAND
     if (server->xwayland) {
         wl_list_remove(&server->new_xwayland_surface.link);
