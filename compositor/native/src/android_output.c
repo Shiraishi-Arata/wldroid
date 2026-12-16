@@ -89,14 +89,10 @@ static int frame_timer_handler(void *data) {
              timer_count, output->wlr_output.enabled,
              output->wlr_output.frame_pending);
     }
-    wlr_output_send_frame(&output->wlr_output);
-    /* Always re-arm the timer regardless of whether the frame signal was
-     * handled. The timer must keep firing to drive the rendering loop.
-     * Previously the timer was only re-armed inside output_commit(), but
-     * if on_output_frame never runs (e.g. the initial output commit failed
-     * and wlr_output_send_frame skipped the signal), the timer would stop
-     * forever after one fire. */
+    /* Arm the next deadline before doing render work. Rearming after the
+     * commit would make every interval frame_delay_ms + render time. */
     wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
+    wlr_output_send_frame(&output->wlr_output);
     return 0;
 }
 
@@ -170,9 +166,6 @@ static bool output_commit(struct wlr_output *wlr_output,
         };
         wlr_output_send_present(wlr_output, &event);
     }
-
-    /* Re-arm the frame timer so the next frame is requested. */
-    wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
 
     return true;
 }
