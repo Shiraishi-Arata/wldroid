@@ -22,7 +22,7 @@
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
-#include <wlr/types/wlr_seat.h>
+#include <wlr/interfaces/wlr_pointer.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/util/log.h>
@@ -719,8 +719,11 @@ void input_handler_destroy(struct compositor_server *server) {
     relative_pointer_manager = NULL;
     pointer_constraints = NULL;
     input_server = NULL;
+    if (pointer && server && server->cursor) {
+        wlr_cursor_detach_input_device(server->cursor, &pointer->base);
+    }
     if (pointer) {
-        wlr_input_device_finish(&pointer->base);
+        wlr_pointer_finish(pointer);
         free(pointer);
         pointer = NULL;
     }
