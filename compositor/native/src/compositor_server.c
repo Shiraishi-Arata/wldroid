@@ -45,6 +45,9 @@
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
+#include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_xcursor_manager.h>
+#include <wlr/types/wlr_pointer.h>
 #include <wlr/util/log.h>
 
 #include <wlr/config.h>
@@ -726,6 +729,22 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
 
     server->xdg_shell = wlr_xdg_shell_create(server->wl_display, 6);
     server->seat = wlr_seat_create(server->wl_display, "seat0");
+    /* ---- Cursor (pointer image + output cursor per output) ---- */
+    server->cursor = wlr_cursor_create();
+    if (!server->cursor) {
+        wlr_log(WLR_ERROR, "Failed to create wlr_cursor");
+        goto err_alloc;
+    }
+    wlr_cursor_attach_output_layout(server->cursor, server->output_layout);
+
+    server->xcursor_manager =
+        wlr_xcursor_manager_create("Adwaita", 24);
+    if (!server->xcursor_manager) {
+        wlr_log(WLR_ERROR, "Failed to create wlr_xcursor_manager");
+        goto err_alloc;
+    }
+    wlr_cursor_set_xcursor(server->cursor,
+                           server->xcursor_manager, "default");
 
     /* Clipboard requests are accepted even when Android sync is disabled. */
     server->clipboard = clipboard_handler_create(server);
@@ -824,6 +843,10 @@ err_backend:
         clipboard_handler_destroy(server->clipboard);
         server->clipboard = NULL;
     }
+    if (server->cursor) {
+        wlr_cursor_destroy(server->cursor);
+        server->cursor = NULL;
+    }
     /* Error teardown can happen after every listener was registered. */
 #if WLR_HAS_XWAYLAND
     if (server->xwayland) {
@@ -912,6 +935,11 @@ void compositor_server_destroy(struct compositor_server *server) {
 
     /* Clean up input handler. */
     input_handler_destroy(server);
+    /* Clean up cursor (before input handler — cursor holds pointer device). */
+    if (server->cursor) {
+        wlr_cursor_destroy(server->cursor);
+        server->cursor = NULL;
+    }
 
     /* Remove listeners before destroying the objects they reference. */
     wl_list_remove(&server->new_output.link);

@@ -38,6 +38,9 @@ struct compositor_server {
     struct wlr_xdg_shell *xdg_shell;
     struct wlr_compositor *compositor;
     struct wlr_seat *seat;
+    /* Cursor (wlroots cursor object + XCursor theme for visible pointer image) */
+    struct wlr_cursor *cursor;
+    struct wlr_xcursor_manager *xcursor_manager;
 
     /* Output */
     struct wlr_output *output;

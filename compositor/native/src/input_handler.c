@@ -23,6 +23,7 @@
 #include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/util/log.h>
 #include <wlr/util/region.h>
@@ -55,6 +56,8 @@ enum input_event_type {
     INPUT_POINTER_BUTTON,
     INPUT_POINTER_SCROLL,
 };
+static const struct wlr_pointer_impl pointer_impl = { 0 };
+static struct wlr_pointer *pointer = NULL;
 
 struct input_event {
     enum input_event_type type;
@@ -483,6 +486,11 @@ static void dispatch_pointer_motion(struct compositor_server *server,
                                        sx, sy);
     }
     wlr_seat_pointer_notify_frame(server->seat);
+    /* Move the cursor image by the received deltas. */
+    if (server->cursor) {
+        wlr_cursor_move(server->cursor, &pointer->base,
+                        ev->pointer_motion.dx, ev->pointer_motion.dy);
+    }
 }
 
 static void dispatch_pointer_button(struct compositor_server *server,
@@ -645,6 +653,19 @@ int input_handler_init(struct compositor_server *server) {
                               WL_SEAT_CAPABILITY_KEYBOARD |
                               WL_SEAT_CAPABILITY_POINTER |
                               WL_SEAT_CAPABILITY_TOUCH);
+    /* ---- Pointer device (attached to cursor for visible pointer image) ---- */
+    struct wlr_pointer *p = calloc(1, sizeof(*p));
+    if (!p) {
+        wlr_log(WLR_ERROR, "input_handler: calloc pointer failed");
+        wl_event_source_remove(server->input_event_source);
+        close(server->input_pipe[0]);
+        close(server->input_pipe[1]);
+        return -1;
+    }
+    wlr_pointer_init(p, &pointer_impl, "android-pointer");
+    wlr_cursor_attach_input_device(server->cursor, &p->base);
+    pointer = p;
+    wlr_log(WLR_INFO, "input_handler: pointer device created and attached to cursor");
 
     /* Reset ring buffer state. */
     __atomic_store_n(&ring_head, 0, __ATOMIC_RELAXED);
@@ -698,6 +719,11 @@ void input_handler_destroy(struct compositor_server *server) {
     relative_pointer_manager = NULL;
     pointer_constraints = NULL;
     input_server = NULL;
+    if (pointer) {
+        wlr_input_device_finish(&pointer->base);
+        free(pointer);
+        pointer = NULL;
+    }
 }
 
 int input_handler_get_pointer_lock_pipe_fd(struct compositor_server *server) {
