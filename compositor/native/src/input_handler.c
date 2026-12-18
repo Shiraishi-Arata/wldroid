@@ -486,10 +486,13 @@ static void dispatch_pointer_motion(struct compositor_server *server,
                                        sx, sy);
     }
     wlr_seat_pointer_notify_frame(server->seat);
-    /* Move the cursor image by the received deltas. */
+    /* Keep the cursor image on the same absolute coordinates the seat and
+     * hit-testing use. Accumulating the deltas instead drifts from them:
+     * absolute events (clicks, touch) carry zero deltas, so the drawn
+     * cursor would stay behind while clicks land at (x, y). */
     if (server->cursor) {
-        wlr_cursor_move(server->cursor, &pointer->base,
-                        ev->pointer_motion.dx, ev->pointer_motion.dy);
+        wlr_cursor_warp(server->cursor, &pointer->base,
+                        ev->pointer_motion.x, ev->pointer_motion.y);
     }
 }
 
