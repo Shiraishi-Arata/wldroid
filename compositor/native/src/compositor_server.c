@@ -711,7 +711,7 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
 
     /* ---- Wayland protocols ---- */
     server->compositor =
-        wlr_compositor_create(server->wl_display, 5, server->renderer);
+        wlr_compositor_create(server->wl_display, 6, server->renderer);
     wlr_subcompositor_create(server->wl_display);
     wlr_data_device_manager_create(server->wl_display);
     wlr_data_control_manager_v1_create(server->wl_display);
@@ -724,7 +724,7 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
     wlr_primary_selection_v1_device_manager_create(server->wl_display);
     wlr_cursor_shape_manager_v1_create(server->wl_display, 1);
 
-    server->xdg_shell = wlr_xdg_shell_create(server->wl_display, 3);
+    server->xdg_shell = wlr_xdg_shell_create(server->wl_display, 6);
     server->seat = wlr_seat_create(server->wl_display, "seat0");
 
     /* Clipboard requests are accepted even when Android sync is disabled. */
