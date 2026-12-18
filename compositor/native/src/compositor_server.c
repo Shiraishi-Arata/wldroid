@@ -48,6 +48,7 @@
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_buffer.h>
 #include <wlr/util/log.h>
 
 #include <wlr/config.h>
@@ -112,6 +113,114 @@ static void handle_client_created(struct wl_listener *listener, void *data) {
     wrapper->server = server;
     wrapper->listener.notify = handle_client_destroyed;
     wl_client_add_destroy_listener(client, &wrapper->listener);
+}
+
+/* ------------------------------------------------------------------ */
+/* Built-in cursor                                                     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Android ships no XCursor theme, so wlr_cursor_set_xcursor() would leave
+ * the pointer invisible. Render a classic arrow into a small buffer and
+ * hand it to the cursor as a fallback image.
+ */
+
+static bool cursor_point_in_polygon(float px, float py,
+                                    const float *poly, int count) {
+    bool inside = false;
+    for (int i = 0, j = count - 1; i < count; j = i++) {
+        float xi = poly[i * 2], yi = poly[i * 2 + 1];
+        float xj = poly[j * 2], yj = poly[j * 2 + 1];
+        if (((yi > py) != (yj > py)) &&
+            (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+static struct wlr_buffer *create_builtin_cursor_buffer(
+        struct wlr_allocator *allocator) {
+    enum { CURSOR_SIZE = 24, SUBSAMPLES = 4 };
+    /* Arrow tip at the top-left, straight left edge, notched tail. */
+    static const float arrow[] = {
+        1.0f, 1.0f,
+        1.0f, 19.0f,
+        5.5f, 15.0f,
+        8.5f, 23.0f,
+        12.0f, 21.0f,
+        9.0f, 13.0f,
+        15.0f, 13.0f,
+    };
+    enum { ARROW_POINTS = sizeof(arrow) / (2 * sizeof(arrow[0])) };
+
+    /* Same outline scaled towards the centroid: the white core. */
+    float core[ARROW_POINTS * 2];
+    float cx = 0.0f, cy = 0.0f;
+    for (int i = 0; i < ARROW_POINTS; i++) {
+        cx += arrow[i * 2];
+        cy += arrow[i * 2 + 1];
+    }
+    cx /= ARROW_POINTS;
+    cy /= ARROW_POINTS;
+    for (int i = 0; i < ARROW_POINTS; i++) {
+        core[i * 2] = cx + (arrow[i * 2] - cx) * 0.65f;
+        core[i * 2 + 1] = cy + (arrow[i * 2 + 1] - cy) * 0.65f;
+    }
+
+    uint64_t modifiers[1] = { DRM_FORMAT_MOD_LINEAR };
+    struct wlr_drm_format format = {
+        .format = DRM_FORMAT_ABGR8888,
+        .len = 1,
+        .capacity = 1,
+        .modifiers = modifiers,
+    };
+    struct wlr_buffer *buffer =
+        wlr_allocator_create_buffer(allocator, CURSOR_SIZE, CURSOR_SIZE, &format);
+    if (!buffer) {
+        wlr_log(WLR_ERROR, "cursor: failed to allocate fallback buffer");
+        return NULL;
+    }
+
+    void *data = NULL;
+    uint32_t buffer_format = 0;
+    size_t stride = 0;
+    if (!wlr_buffer_begin_data_ptr_access(buffer,
+            WLR_BUFFER_DATA_PTR_ACCESS_WRITE, &data, &buffer_format, &stride)) {
+        wlr_buffer_drop(buffer);
+        return NULL;
+    }
+
+    for (int y = 0; y < CURSOR_SIZE; y++) {
+        uint8_t *row = (uint8_t *)data + (size_t)y * stride;
+        for (int x = 0; x < CURSOR_SIZE; x++) {
+            int outline_hits = 0, core_hits = 0;
+            for (int sy = 0; sy < SUBSAMPLES; sy++) {
+                for (int sx = 0; sx < SUBSAMPLES; sx++) {
+                    float px = x + (sx + 0.5f) / SUBSAMPLES;
+                    float py = y + (sy + 0.5f) / SUBSAMPLES;
+                    if (cursor_point_in_polygon(px, py, arrow, ARROW_POINTS))
+                        outline_hits++;
+                    if (cursor_point_in_polygon(px, py, core, ARROW_POINTS))
+                        core_hits++;
+                }
+            }
+            enum { SAMPLES = SUBSAMPLES * SUBSAMPLES };
+            float coverage = (float)outline_hits / SAMPLES;
+            float value = core_hits * 2 >= outline_hits ? 1.0f : 0.0f;
+            /* Premultiplied RGBA, byte order R,G,B,A for ABGR8888. */
+            uint8_t premul = (uint8_t)(value * coverage * 255.0f + 0.5f);
+            uint8_t alpha = (uint8_t)(coverage * 255.0f + 0.5f);
+            uint8_t *pixel = row + (size_t)x * 4;
+            pixel[0] = premul;
+            pixel[1] = premul;
+            pixel[2] = premul;
+            pixel[3] = alpha;
+        }
+    }
+
+    wlr_buffer_end_data_ptr_access(buffer);
+    return buffer;
 }
 
 /* ------------------------------------------------------------------ */
@@ -739,12 +848,23 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
 
     server->xcursor_manager =
         wlr_xcursor_manager_create("Adwaita", 24);
-    if (!server->xcursor_manager) {
-        wlr_log(WLR_ERROR, "Failed to create wlr_xcursor_manager");
-        goto err_alloc;
+    bool theme_loaded = server->xcursor_manager != NULL &&
+        wlr_xcursor_manager_load(server->xcursor_manager, 1);
+    if (theme_loaded) {
+        wlr_cursor_set_xcursor(server->cursor,
+                               server->xcursor_manager, "default");
+    } else {
+        wlr_log(WLR_INFO, "No XCursor theme found, using built-in cursor");
+        struct wlr_buffer *cursor_buffer =
+            create_builtin_cursor_buffer(server->allocator);
+        if (cursor_buffer) {
+            /* Hotspot: the arrow tip, one pixel in from the corner. */
+            wlr_cursor_set_buffer(server->cursor, cursor_buffer, 1, 1, 1);
+            wlr_buffer_drop(cursor_buffer);
+        } else {
+            wlr_log(WLR_ERROR, "Failed to create built-in cursor image");
+        }
     }
-    wlr_cursor_set_xcursor(server->cursor,
-                           server->xcursor_manager, "default");
 
     /* Clipboard requests are accepted even when Android sync is disabled. */
     server->clipboard = clipboard_handler_create(server);
@@ -847,6 +967,10 @@ err_backend:
         wlr_cursor_destroy(server->cursor);
         server->cursor = NULL;
     }
+    if (server->xcursor_manager) {
+        wlr_xcursor_manager_destroy(server->xcursor_manager);
+        server->xcursor_manager = NULL;
+    }
     /* Error teardown can happen after every listener was registered. */
 #if WLR_HAS_XWAYLAND
     if (server->xwayland) {
@@ -939,6 +1063,10 @@ void compositor_server_destroy(struct compositor_server *server) {
     if (server->cursor) {
         wlr_cursor_destroy(server->cursor);
         server->cursor = NULL;
+    }
+    if (server->xcursor_manager) {
+        wlr_xcursor_manager_destroy(server->xcursor_manager);
+        server->xcursor_manager = NULL;
     }
 
     /* Remove listeners before destroying the objects they reference. */
