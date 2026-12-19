@@ -1,0 +1,94 @@
+diff --git a/include/render/vulkan.h b/include/render/vulkan.h
+index abeb11cc..6a74b949 100644
+--- a/include/render/vulkan.h
++++ b/include/render/vulkan.h
+@@ -501,6 +501,7 @@ struct wlr_vk_shared_buffer {
+ 	void *cpu_mapping;
+ 	struct wl_array allocs; // struct wlr_vk_allocation
+ 	int64_t last_used_ms;
++	bool coherent; // memory is host-coherent; otherwise flush after CPU writes
+ };
+ 
+ // Suballocated range on a buffer.
+diff --git a/render/vulkan/pass.c b/render/vulkan/pass.c
+index 65ce239f..963d974d 100644
+--- a/render/vulkan/pass.c
++++ b/render/vulkan/pass.c
+@@ -1003,8 +1003,7 @@ static bool create_3d_lut_image(struct wlr_vk_renderer *renderer,
+ 	}
+ 
+ 	char *map = (char*)span.buffer->cpu_mapping + span.alloc.start;
+-	float *dst = (float*)map;
+-	size_t dim_len = lut_3d->dim_len;
++	float *dst = (float*)map;	size_t dim_len = lut_3d->dim_len;
+ 	for (size_t b_index = 0; b_index < dim_len; b_index++) {
+ 		for (size_t g_index = 0; g_index < dim_len; g_index++) {
+ 			for (size_t r_index = 0; r_index < dim_len; r_index++) {
+@@ -1019,6 +1018,16 @@ static bool create_3d_lut_image(struct wlr_vk_renderer *renderer,
+ 		}
+ 	}
+ 
++	if (!span.buffer->coherent) {
++		VkMappedMemoryRange range = {
++			.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
++			.memory = span.buffer->memory,
++			.offset = 0,
++			.size = VK_WHOLE_SIZE,
++		};
++		vkFlushMappedMemoryRanges(renderer->dev->dev, 1, &range);
++	}
++
+ 	VkCommandBuffer cb = vulkan_record_stage_cb(renderer);
+ 	vulkan_change_layout(cb, *image,
+ 		VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+diff --git a/render/vulkan/renderer.c b/render/vulkan/renderer.c
+index 11d5b0b9..bb2bdca7 100644
+--- a/render/vulkan/renderer.c
++++ b/render/vulkan/renderer.c
+@@ -300,13 +300,24 @@ struct wlr_vk_buffer_span vulkan_get_stage_span(struct wlr_vk_renderer *r,
+ 	VkMemoryRequirements mem_reqs;
+ 	vkGetBufferMemoryRequirements(r->dev->dev, buf->buffer, &mem_reqs);
+ 
++	// Prefer host-cached memory: CPU writes to write-combined (uncached
++	// coherent) memory are several times slower, which dominates frame
++	// uploads. If only coherent memory exists, keep the old behaviour.
+ 	int mem_type_index = vulkan_find_mem_type(r->dev,
+ 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+-		VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, mem_reqs.memoryTypeBits);
++		VK_MEMORY_PROPERTY_HOST_CACHED_BIT, mem_reqs.memoryTypeBits);
++	bool coherent = false;
++	if (mem_type_index < 0) {
++		mem_type_index = vulkan_find_mem_type(r->dev,
++			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++			VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, mem_reqs.memoryTypeBits);
++		coherent = true;
++	}
+ 	if (mem_type_index < 0) {
+ 		wlr_log(WLR_ERROR, "Failed to find memory type");
+ 		goto error;
+ 	}
++	buf->coherent = coherent;
+ 
+ 	VkMemoryAllocateInfo mem_info = {
+ 		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+diff --git a/render/vulkan/texture.c b/render/vulkan/texture.c
+index 49b96b50..0e08ad6d 100644
+--- a/render/vulkan/texture.c
++++ b/render/vulkan/texture.c
+@@ -126,6 +126,16 @@ static bool write_pixels(struct wlr_vk_texture *texture,
+ 		buf_off += height * packed_stride;
+ 	}
+ 
++	if (!span.buffer->coherent) {
++		VkMappedMemoryRange range = {
++			.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
++			.memory = span.buffer->memory,
++			.offset = 0,
++			.size = VK_WHOLE_SIZE,
++		};
++		vkFlushMappedMemoryRanges(renderer->dev->dev, 1, &range);
++	}
++
+ 	// record staging cb
+ 	// will be executed before next frame
+ 	VkCommandBuffer cb = vulkan_record_stage_cb(renderer);

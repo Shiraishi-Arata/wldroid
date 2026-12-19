@@ -28,6 +28,7 @@
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
@@ -52,13 +53,16 @@
 #include <wlr/util/log.h>
 
 #include <wlr/config.h>
-#include <wlr/render/vulkan.h>
+#include <wlr/render/gles2.h>
 #include <wlr/render/drm_format_set.h>
 
 /* linux-dmabuf-v1 — advertised with the driver's Vulkan format set */
 #include <wlr/types/wlr_linux_dmabuf_v1.h>
 #include <sys/sysmacros.h>    /* makedev() */
 #include <drm_fourcc.h>       /* DRM_FORMAT_*, DRM_FORMAT_MOD_INVALID */
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define LOGI_COMP(...) __android_log_print(ANDROID_LOG_INFO, "Compositor", __VA_ARGS__)
 
@@ -458,6 +462,240 @@ static void on_new_output(struct wl_listener *listener, void *data) {
     LOGI_COMP("Output configured: %s", wlr_output->name);
 }
 
+struct direct_scanout_candidate {
+    int count;
+    struct wlr_scene_buffer *buffer;
+    int x, y;
+    struct { int x, y, w, h; } extra[4];
+};
+
+static void direct_scanout_iterator(struct wlr_scene_buffer *buffer,
+                                    int sx, int sy, void *data) {
+    struct direct_scanout_candidate *cand = data;
+    cand->count++;
+    if (cand->count == 1) {
+        cand->buffer = buffer;
+        cand->x = sx;
+        cand->y = sy;
+    } else if (cand->count <= 5) {
+        cand->extra[cand->count - 2].x = sx;
+        cand->extra[cand->count - 2].y = sy;
+        cand->extra[cand->count - 2].w = buffer->dst_width;
+        cand->extra[cand->count - 2].h = buffer->dst_height;
+    }
+}
+
+/* Row copy for matching 32-bpp formats; returns false if any pixel is
+ * non-opaque (byte 3 of each pixel is the alpha channel in both
+ * ARGB8888 and ABGR8888 memory layouts). */
+static bool copy_check_opaque(void *dst, size_t dst_stride, const void *src,
+                              size_t src_stride, int width, int height) {
+    bool opaque = true;
+    for (int y = 0; y < height; y++) {
+        const uint8_t *s = (const uint8_t *)src + (size_t)y * src_stride;
+        uint8_t *d = (uint8_t *)dst + (size_t)y * dst_stride;
+        int x = width;
+#if defined(__aarch64__)
+        const uint32x4_t alpha_mask = vdupq_n_u32(0xFF000000u);
+        for (; x >= 4; x -= 4) {
+            uint32x4_t v = vld1q_u32((const uint32_t *)s);
+            if (opaque)
+                opaque = vminvq_u32(vceqq_u32(vandq_u32(v, alpha_mask), alpha_mask)) != 0;
+            vst1q_u32((uint32_t *)d, v);
+            s += 16;
+            d += 16;
+        }
+#endif
+        for (; x > 0; x--) {
+            if (s[3] != 0xFF)
+                opaque = false;
+            memcpy(d, s, 4);
+            s += 4;
+            d += 4;
+        }
+    }
+    return opaque;
+}
+
+/* BGRA -> RGBA swizzle (wl_shm ARGB8888/XRGB8888 -> AHB R8G8B8A8).
+ * Returns false if a pixel with non-opaque alpha is found while checking. */
+static bool copy_swizzle_rb(void *dst, size_t dst_stride, const void *src,
+                            size_t src_stride, int width, int height, bool check_alpha) {
+    bool opaque = true;
+    for (int y = 0; y < height; y++) {
+        const uint8_t *s = (const uint8_t *)src + (size_t)y * src_stride;
+        uint8_t *d = (uint8_t *)dst + (size_t)y * dst_stride;
+        int x = width;
+#if defined(__aarch64__)
+        const uint8x16_t tbl = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
+        const uint32x4_t alpha_mask = vdupq_n_u32(0xFF000000u);
+        for (; x >= 4; x -= 4) {
+            uint8x16_t v = vld1q_u8(s);
+            if (check_alpha && opaque) {
+                uint32x4_t a = vandq_u32(vreinterpretq_u32_u8(v), alpha_mask);
+                opaque = vminvq_u32(vceqq_u32(a, alpha_mask)) != 0;
+            }
+            vst1q_u8(d, vqtbl1q_u8(v, tbl));
+            s += 16;
+            d += 16;
+        }
+#endif
+        for (; x > 0; x--) {
+            if (check_alpha && s[3] != 0xFF)
+                opaque = false;
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+            s += 4;
+            d += 4;
+        }
+    }
+    return opaque;
+}
+
+/* When the scene is exactly one opaque, unscaled, full-output client buffer,
+ * blit it straight into the output buffer and present that. Skips the whole
+ * renderer (compositing plus driver submit) for the common fullscreen case.
+ * Returns false when the normal scene render must be used instead. */
+static int dscan_trace = 14;
+#define DSCAN_TRACE(...) do { if (dscan_trace > 0) { dscan_trace--; LOGI_COMP(__VA_ARGS__); } } while (0)
+
+static bool try_direct_scanout(struct compositor_server *server) {
+    struct wlr_output *output = server->output;
+    struct wlr_scene_output *scene_output = server->scene_output;
+    if (!output || !scene_output || !output->enabled || output->swapchain == NULL)
+        return false;
+
+    struct direct_scanout_candidate cand = {0};
+    wlr_scene_output_for_each_buffer(scene_output, direct_scanout_iterator, &cand);
+
+    static int dbg_left = 8;
+    if (dbg_left > 0 && cand.count > 0) {
+        dbg_left--;
+        LOGI_COMP("direct-scanout check: count=%d x=%d y=%d opaque=%d opacity=%.2f dst=%dx%d src=%.0fx%.0f@%.0f,%.0f out=%dx%d",
+                  cand.count, cand.x, cand.y,
+                  cand.buffer ? (int)cand.buffer->WLR_PRIVATE.buffer_is_opaque : -1,
+                  cand.buffer ? cand.buffer->opacity : -1.0f,
+                  cand.buffer ? cand.buffer->dst_width : 0,
+                  cand.buffer ? cand.buffer->dst_height : 0,
+                  cand.buffer ? cand.buffer->src_box.width : 0,
+                  cand.buffer ? cand.buffer->src_box.height : 0,
+                  cand.buffer ? cand.buffer->src_box.x : 0,
+                  cand.buffer ? cand.buffer->src_box.y : 0,
+                  output->width, output->height);
+    }
+
+    static int multi_left = 6;
+    if (cand.count > 1 && multi_left > 0) {
+        multi_left--;
+        LOGI_COMP("dscan: %d buffers: first %dx%d@%d,%d, then %dx%d@%d,%d, %dx%d@%d,%d",
+                  cand.count,
+                  cand.buffer ? cand.buffer->dst_width : 0, cand.buffer ? cand.buffer->dst_height : 0, cand.x, cand.y,
+                  cand.extra[0].w, cand.extra[0].h, cand.extra[0].x, cand.extra[0].y,
+                  cand.extra[1].w, cand.extra[1].h, cand.extra[1].x, cand.extra[1].y);
+    }
+    static int hist[3], hist_frames, hist_blits;
+    hist[cand.count > 1 ? 2 : cand.count]++;
+    if (++hist_frames >= 120) {
+        LOGI_COMP("dscan hist: n0=%d n1=%d n2+=%d blits=%d",
+                  hist[0], hist[1], hist[2], hist_blits);
+        hist[0] = hist[1] = hist[2] = 0;
+        hist_frames = 0;
+        hist_blits = 0;
+    }
+    if (cand.count != 1)
+        return false;
+
+    struct wlr_scene_buffer *sb = cand.buffer;
+    if (!sb || !sb->buffer || sb->opacity != 1.0f)
+        return false;
+    if (sb->transform != WL_OUTPUT_TRANSFORM_NORMAL)
+        return false;
+    if (cand.x != 0 || cand.y != 0)
+        return false;
+    if (sb->dst_width != output->width || sb->dst_height != output->height)
+        return false;
+    if (sb->src_box.x != 0 || sb->src_box.y != 0 ||
+            sb->src_box.width != output->width || sb->src_box.height != output->height)
+        return false;
+
+    struct wlr_buffer *client = sb->buffer;
+    uint32_t src_fmt;
+    size_t src_stride;
+    void *src_data;
+    if (!wlr_buffer_begin_data_ptr_access(client, WLR_BUFFER_DATA_PTR_ACCESS_READ,
+            &src_data, &src_fmt, &src_stride)) {
+        DSCAN_TRACE("dscan: client data access failed");
+        return false;
+    }
+    DSCAN_TRACE("dscan: src fmt=0x%x stride=%zu", src_fmt, src_stride);
+
+    struct wlr_buffer *dst = wlr_swapchain_acquire(output->swapchain);
+    if (!dst) {
+        DSCAN_TRACE("dscan: swapchain acquire failed");
+        wlr_buffer_end_data_ptr_access(client);
+        return false;
+    }
+    if (dst->width != output->width || dst->height != output->height) {
+        DSCAN_TRACE("dscan: dst %dx%d != output %dx%d", dst->width, dst->height,
+                    output->width, output->height);
+        wlr_buffer_end_data_ptr_access(client);
+        wlr_buffer_unlock(dst);
+        return false;
+    }
+
+    uint32_t dst_fmt;
+    size_t dst_stride;
+    void *dst_data;
+    if (!wlr_buffer_begin_data_ptr_access(dst, WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
+            &dst_data, &dst_fmt, &dst_stride)) {
+        DSCAN_TRACE("dscan: dst data access failed");
+        wlr_buffer_end_data_ptr_access(client);
+        wlr_buffer_unlock(dst);
+        return false;
+    }
+    DSCAN_TRACE("dscan: dst fmt=0x%x stride=%zu", dst_fmt, dst_stride);
+
+    bool copied = false;
+    bool opaque = true;
+    if (src_fmt == dst_fmt) {
+        opaque = copy_check_opaque(dst_data, dst_stride, src_data, src_stride,
+                                   output->width, output->height);
+        copied = true;
+    } else if ((src_fmt == DRM_FORMAT_ARGB8888 || src_fmt == DRM_FORMAT_XRGB8888) &&
+               dst_fmt == DRM_FORMAT_ABGR8888) {
+        opaque = copy_swizzle_rb(dst_data, dst_stride, src_data, src_stride,
+                                 output->width, output->height,
+                                 src_fmt == DRM_FORMAT_ARGB8888);
+        copied = true;
+    }
+    wlr_buffer_end_data_ptr_access(dst);
+    wlr_buffer_end_data_ptr_access(client);
+
+    DSCAN_TRACE("dscan: copied=%d opaque=%d", copied, opaque);
+
+    bool committed = false;
+    if (copied && opaque) {
+        struct wlr_output_state state;
+        wlr_output_state_init(&state);
+        wlr_output_state_set_buffer(&state, dst);
+        committed = wlr_output_commit_state(output, &state);
+        wlr_output_state_finish(&state);
+    }
+    wlr_buffer_unlock(dst);
+
+    static int direct_count = 0;
+    if (committed) {
+        hist_blits++;
+    }
+    if (committed && (++direct_count <= 5 || direct_count % 300 == 0)) {
+        LOGI_COMP("Direct scanout blit #%d (%dx%d, src=0x%08x dst=0x%08x)",
+                  direct_count, output->width, output->height, src_fmt, dst_fmt);
+    }
+    return committed;
+}
+
 static void on_output_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct compositor_server *server =
@@ -473,7 +711,10 @@ static void on_output_frame(struct wl_listener *listener, void *data) {
         return;
     }
 
-    bool committed = wlr_scene_output_commit(scene_output, NULL);
+    bool committed = try_direct_scanout(server);
+    if (!committed) {
+        committed = wlr_scene_output_commit(scene_output, NULL);
+    }
     static int frame_count = 0;
     if (++frame_count <= 5 || frame_count % 600 == 0) {
         LOGI_COMP("Frame %d: committed=%d, output %dx%d", frame_count,
@@ -892,10 +1133,10 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
         goto err_display;
     }
 
-    /* ---- Hardware Vulkan renderer; no software or alternate-renderer fallback ---- */
-    server->renderer = wlr_vk_renderer_create_with_drm_fd(-1);
+    /* ---- Hardware GLES2 renderer; no software or alternate-renderer fallback ---- */
+    server->renderer = wlr_gles2_renderer_create_with_drm_fd(-1);
     if (!server->renderer) {
-        wlr_log(WLR_ERROR, "Failed to create Android Vulkan renderer");
+        wlr_log(WLR_ERROR, "Failed to create Android GLES2 renderer");
         goto err_backend;
     }
 

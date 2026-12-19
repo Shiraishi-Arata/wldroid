@@ -286,7 +286,11 @@ struct wlr_output *android_output_create(struct android_backend *backend,
     output->backend = backend;
     output->native_window = window;
     ANativeWindow_acquire(window);  /* Take our own reference */
-    output->frame_delay_ms = 1000 / 60; /* ~16 ms for 60 Hz */
+    /* Frame interval is tunable for experiments: WLDROID_FRAME_MS (default 60 Hz). */
+    const char *frame_ms = getenv("WLDROID_FRAME_MS");
+    output->frame_delay_ms = frame_ms ? atoi(frame_ms) : (1000 / 60);
+    if (output->frame_delay_ms < 1)
+        output->frame_delay_ms = 1;
 
     /* Try to create an ASurfaceControl for zero-copy buffer presentation. */
     output->surface_control =

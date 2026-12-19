@@ -1,0 +1,38 @@
+diff --git a/render/egl.c b/render/egl.c
+index c6210337..78ace14d 100644
+--- a/render/egl.c
++++ b/render/egl.c
+@@ -421,8 +421,14 @@ static bool egl_init(struct wlr_egl *egl, EGLenum platform,
+ 	display_attribs[display_attribs_len++] = EGL_NONE;
+ 	assert(display_attribs_len <= sizeof(display_attribs) / sizeof(display_attribs[0]));
+ 
+-	EGLDisplay display = egl->procs.eglGetPlatformDisplayEXT(platform,
+-		remote_display, display_attribs);
++	EGLDisplay display;
++	if (platform == 0) {
++		// Classic path: no platform extension available (e.g. Android).
++		display = eglGetDisplay((EGLNativeDisplayType) remote_display);
++	} else {
++		display = egl->procs.eglGetPlatformDisplayEXT(platform,
++			remote_display, display_attribs);
++	}
+ 	if (display == EGL_NO_DISPLAY) {
+ 		wlr_log(WLR_ERROR, "Failed to create EGL display");
+ 		return false;
+@@ -638,6 +644,16 @@ struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
+ 	}
+ #endif
+ 
++#ifdef __ANDROID__
++	// No GBM and often no EGL_EXT_platform_device on Android: fall back to
++	// the default display. Surfaceless contexts are supported by the vendor
++	// GLES driver.
++	if (egl_init(egl, 0, EGL_DEFAULT_DISPLAY, true)) {
++		wlr_log(WLR_DEBUG, "Using EGL_DEFAULT_DISPLAY");
++		return egl;
++	}
++#endif
++
+ error:
+ 	wlr_log(WLR_ERROR, "Failed to initialize EGL context");
+ 	free(egl);

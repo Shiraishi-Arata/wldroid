@@ -65,14 +65,40 @@ bash "$PROJECT_ROOT/scripts/setup-meson-subprojects.sh"
 
 # Apply the Android Vulkan 1.1 compatibility patch reproducibly without
 # requiring a separate wlroots fork. Fresh clones apply it once; incremental
-# builds recognize the already-patched tree.
+# builds recognize the already-patched tree. 0002 may sit on top of 0001, in
+# which case 0001 can no longer be reverse-checked directly.
 VULKAN_PATCH="$PROJECT_ROOT/compositor/native/patches/0001-android-vulkan-1.1.patch"
+STAGING_PATCH="$PROJECT_ROOT/compositor/native/patches/0002-stage-host-cached-memory.patch"
 if git -C "$EXTERNAL_DIR/wlroots" apply --check "$VULKAN_PATCH" 2>/dev/null; then
     git -C "$EXTERNAL_DIR/wlroots" apply "$VULKAN_PATCH"
 elif git -C "$EXTERNAL_DIR/wlroots" apply --reverse --check "$VULKAN_PATCH" 2>/dev/null; then
     echo "Android Vulkan wlroots patch already applied"
+elif git -C "$EXTERNAL_DIR/wlroots" apply --reverse --check "$STAGING_PATCH" 2>/dev/null; then
+    echo "Android Vulkan wlroots patch already applied (under 0002)"
 else
     echo "ERROR: Android Vulkan wlroots patch does not match the pinned submodule" >&2
+    exit 1
+fi
+
+# Host-cached staging memory (performance). Must be applied after 0001.
+if git -C "$EXTERNAL_DIR/wlroots" apply --check "$STAGING_PATCH" 2>/dev/null; then
+    git -C "$EXTERNAL_DIR/wlroots" apply "$STAGING_PATCH"
+elif git -C "$EXTERNAL_DIR/wlroots" apply --reverse --check "$STAGING_PATCH" 2>/dev/null; then
+    echo "Host-cached staging patch already applied"
+else
+    echo "ERROR: Host-cached staging patch does not match the pinned submodule" >&2
+    exit 1
+fi
+
+# EGL default-display fallback: the Android backend has no GBM and often no
+# EGL_EXT_platform_device, so the GLES2 renderer falls back to eglGetDisplay.
+EGL_PATCH="$PROJECT_ROOT/compositor/native/patches/0003-android-egl-default-display.patch"
+if git -C "$EXTERNAL_DIR/wlroots" apply --check "$EGL_PATCH" 2>/dev/null; then
+    git -C "$EXTERNAL_DIR/wlroots" apply "$EGL_PATCH"
+elif git -C "$EXTERNAL_DIR/wlroots" apply --reverse --check "$EGL_PATCH" 2>/dev/null; then
+    echo "Android EGL default-display patch already applied"
+else
+    echo "ERROR: Android EGL default-display patch does not match the pinned submodule" >&2
     exit 1
 fi
 
