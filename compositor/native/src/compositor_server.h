@@ -22,6 +22,9 @@
 struct wlr_xwayland;
 #endif
 
+struct wlr_buffer;
+struct wlr_surface;
+struct wlr_cursor_shape_manager_v1;
 struct clipboard_handler;
 
 struct compositor_server {
@@ -41,6 +44,9 @@ struct compositor_server {
     /* Cursor (wlroots cursor object + XCursor theme for visible pointer image) */
     struct wlr_cursor *cursor;
     struct wlr_xcursor_manager *xcursor_manager;
+    struct wlr_cursor_shape_manager_v1 *cursor_shape_manager;
+    struct wlr_surface *cursor_surface;
+    bool cursor_theme_loaded;
 
     /* Output */
     struct wlr_output *output;
@@ -82,6 +88,14 @@ struct compositor_server {
     struct wl_listener new_xdg_popup;
     struct wl_listener output_frame;
     struct wl_listener output_request_state;
+    struct wl_listener cursor_request_set_cursor;
+    struct wl_listener cursor_request_set_shape;
+    struct wl_listener cursor_surface_destroy;
+    struct wl_listener pointer_focus_change;
+    bool cursor_set_cursor_listener_registered;
+    bool cursor_set_shape_listener_registered;
+    bool cursor_surface_destroy_listener_registered;
+    bool pointer_focus_listener_registered;
 
     const char *socket_path; /* Wayland socket name (e.g. "wayland-0") */
 

@@ -223,6 +223,192 @@ static struct wlr_buffer *create_builtin_cursor_buffer(
     return buffer;
 }
 
+static void cursor_set_default_image(struct compositor_server *server);
+
+static void cursor_clear_surface_tracking(struct compositor_server *server) {
+    if (!server) return;
+    if (server->cursor_surface_destroy_listener_registered) {
+        wl_list_remove(&server->cursor_surface_destroy.link);
+        wl_list_init(&server->cursor_surface_destroy.link);
+        server->cursor_surface_destroy_listener_registered = false;
+    }
+    server->cursor_surface = NULL;
+}
+
+static void on_cursor_surface_destroy(struct wl_listener *listener,
+                                      void *data) {
+    (void)data;
+    struct compositor_server *server =
+        wl_container_of(listener, server, cursor_surface_destroy);
+    if (server->cursor_surface_destroy_listener_registered) {
+        wl_list_remove(&server->cursor_surface_destroy.link);
+        wl_list_init(&server->cursor_surface_destroy.link);
+        server->cursor_surface_destroy_listener_registered = false;
+    }
+    server->cursor_surface = NULL;
+    /* wlroots unsets the image when the surface dies; restore the default. */
+    cursor_set_default_image(server);
+}
+
+/* Restore the compositor's fallback cursor image. */
+static void cursor_set_default_image(struct compositor_server *server) {
+    if (!server || !server->cursor) return;
+
+    cursor_clear_surface_tracking(server);
+
+    if (server->cursor_theme_loaded && server->xcursor_manager &&
+        wlr_xcursor_manager_get_xcursor(server->xcursor_manager,
+                                        "default", 1) != NULL) {
+        wlr_cursor_set_xcursor(server->cursor,
+                               server->xcursor_manager, "default");
+        return;
+    }
+
+    struct wlr_buffer *buffer =
+        create_builtin_cursor_buffer(server->allocator);
+    if (!buffer) {
+        wlr_log(WLR_ERROR, "cursor: failed to create built-in cursor image");
+        return;
+    }
+    /* Hotspot: the arrow tip, one pixel in from the corner. */
+    wlr_cursor_set_buffer(server->cursor, buffer, 1, 1, 1);
+    wlr_buffer_drop(buffer);
+}
+
+static bool cursor_request_is_valid(struct compositor_server *server,
+                                    struct wlr_seat_client *seat_client,
+                                    uint32_t serial,
+                                    const char *request_name) {
+    if (!server || !server->seat || !server->cursor || !seat_client)
+        return false;
+    if (seat_client != server->seat->pointer_state.focused_client)
+        return false;
+    if (!wlr_seat_client_validate_event_serial(seat_client, serial)) {
+        wlr_log(WLR_DEBUG, "cursor: ignoring %s with invalid serial %u",
+                request_name, serial);
+        return false;
+    }
+    return true;
+}
+
+/* Map missing shapes to the closest cursor available in the built-in theme. */
+static const char *cursor_shape_fallback_name(
+        enum wp_cursor_shape_device_v1_shape shape) {
+    switch (shape) {
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER:
+        return "pointer";
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_PROGRESS:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT:
+        return "wait";
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_VERTICAL_TEXT:
+        return "text";
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING:
+        return "grabbing";
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COL_RESIZE:
+        return "e-resize";
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ROW_RESIZE:
+        return "n-resize";
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE:
+        return "ne-resize";
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE:
+        return "nw-resize";
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE:
+    case WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_SCROLL:
+        return wlr_cursor_shape_v1_name(shape);
+    default:
+        return "default";
+    }
+}
+
+static void cursor_set_shape(struct compositor_server *server,
+                             enum wp_cursor_shape_device_v1_shape shape) {
+    if (!server || !server->cursor) return;
+
+    const char *name = wlr_cursor_shape_v1_name(shape);
+    if (!server->xcursor_manager ||
+        wlr_xcursor_manager_get_xcursor(server->xcursor_manager, name, 1) ==
+            NULL) {
+        name = cursor_shape_fallback_name(shape);
+        if (!server->xcursor_manager ||
+            wlr_xcursor_manager_get_xcursor(server->xcursor_manager,
+                                            name, 1) == NULL) {
+            name = "default";
+        }
+        if (!server->xcursor_manager ||
+            wlr_xcursor_manager_get_xcursor(server->xcursor_manager,
+                                            name, 1) == NULL) {
+            cursor_set_default_image(server);
+            return;
+        }
+    }
+
+    cursor_clear_surface_tracking(server);
+    wlr_cursor_set_xcursor(server->cursor, server->xcursor_manager, name);
+}
+
+/* wl_pointer.set_cursor: clients set their own surface or hide the cursor. */
+static void on_cursor_request_set_cursor(struct wl_listener *listener,
+                                         void *data) {
+    struct compositor_server *server =
+        wl_container_of(listener, server, cursor_request_set_cursor);
+    struct wlr_seat_pointer_request_set_cursor_event *event = data;
+
+    if (!cursor_request_is_valid(server, event->seat_client, event->serial,
+                                 "wl_pointer.set_cursor"))
+        return;
+
+    cursor_clear_surface_tracking(server);
+    if (event->surface) {
+        wlr_cursor_set_surface(server->cursor, event->surface,
+                               event->hotspot_x, event->hotspot_y);
+        server->cursor_surface = event->surface;
+        server->cursor_surface_destroy.notify = on_cursor_surface_destroy;
+        wl_signal_add(&event->surface->events.destroy,
+                      &server->cursor_surface_destroy);
+        server->cursor_surface_destroy_listener_registered = true;
+    } else {
+        wlr_cursor_unset_image(server->cursor);
+    }
+}
+
+/* wp_cursor_shape_device_v1.set_shape: map the requested shape to a cursor. */
+static void on_cursor_request_set_shape(struct wl_listener *listener,
+                                        void *data) {
+    struct compositor_server *server =
+        wl_container_of(listener, server, cursor_request_set_shape);
+    struct wlr_cursor_shape_manager_v1_request_set_shape_event *event = data;
+
+    if (event->device_type !=
+            WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER)
+        return;
+    if (!cursor_request_is_valid(server, event->seat_client, event->serial,
+                                 "wp_cursor_shape_device_v1.set_shape"))
+        return;
+
+    cursor_set_shape(server, event->shape);
+}
+
+/* When the pointer leaves every surface, do not keep a client's hidden cursor. */
+static void on_pointer_focus_change(struct wl_listener *listener, void *data) {
+    struct compositor_server *server =
+        wl_container_of(listener, server, pointer_focus_change);
+    struct wlr_seat_pointer_focus_change_event *event = data;
+
+    if (event->new_surface == NULL)
+        cursor_set_default_image(server);
+}
+
 /* ------------------------------------------------------------------ */
 /* Event handlers                                                      */
 /* ------------------------------------------------------------------ */
@@ -834,7 +1020,8 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
     wlr_xdg_output_manager_v1_create(server->wl_display,
                                      server->output_layout);
     wlr_primary_selection_v1_device_manager_create(server->wl_display);
-    wlr_cursor_shape_manager_v1_create(server->wl_display, 1);
+    server->cursor_shape_manager =
+        wlr_cursor_shape_manager_v1_create(server->wl_display, 1);
 
     server->xdg_shell = wlr_xdg_shell_create(server->wl_display, 6);
     server->seat = wlr_seat_create(server->wl_display, "seat0");
@@ -848,23 +1035,29 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
 
     server->xcursor_manager =
         wlr_xcursor_manager_create("Adwaita", 24);
-    bool theme_loaded = server->xcursor_manager != NULL &&
+    server->cursor_theme_loaded = server->xcursor_manager != NULL &&
         wlr_xcursor_manager_load(server->xcursor_manager, 1);
-    if (theme_loaded) {
-        wlr_cursor_set_xcursor(server->cursor,
-                               server->xcursor_manager, "default");
-    } else {
+    if (!server->cursor_theme_loaded)
         wlr_log(WLR_INFO, "No XCursor theme found, using built-in cursor");
-        struct wlr_buffer *cursor_buffer =
-            create_builtin_cursor_buffer(server->allocator);
-        if (cursor_buffer) {
-            /* Hotspot: the arrow tip, one pixel in from the corner. */
-            wlr_cursor_set_buffer(server->cursor, cursor_buffer, 1, 1, 1);
-            wlr_buffer_drop(cursor_buffer);
-        } else {
-            wlr_log(WLR_ERROR, "Failed to create built-in cursor image");
-        }
+    cursor_set_default_image(server);
+
+    server->cursor_request_set_cursor.notify = on_cursor_request_set_cursor;
+    wl_signal_add(&server->seat->events.request_set_cursor,
+                  &server->cursor_request_set_cursor);
+    server->cursor_set_cursor_listener_registered = true;
+
+    if (server->cursor_shape_manager) {
+        server->cursor_request_set_shape.notify =
+            on_cursor_request_set_shape;
+        wl_signal_add(&server->cursor_shape_manager->events.request_set_shape,
+                      &server->cursor_request_set_shape);
+        server->cursor_set_shape_listener_registered = true;
     }
+
+    server->pointer_focus_change.notify = on_pointer_focus_change;
+    wl_signal_add(&server->seat->pointer_state.events.focus_change,
+                  &server->pointer_focus_change);
+    server->pointer_focus_listener_registered = true;
 
     /* Clipboard requests are accepted even when Android sync is disabled. */
     server->clipboard = clipboard_handler_create(server);
@@ -951,6 +1144,22 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
     return server;
 
 err_alloc:
+    if (server->cursor_set_cursor_listener_registered) {
+        wl_list_remove(&server->cursor_request_set_cursor.link);
+        server->cursor_set_cursor_listener_registered = false;
+    }
+    if (server->cursor_set_shape_listener_registered) {
+        wl_list_remove(&server->cursor_request_set_shape.link);
+        server->cursor_set_shape_listener_registered = false;
+    }
+    if (server->pointer_focus_listener_registered) {
+        wl_list_remove(&server->pointer_focus_change.link);
+        server->pointer_focus_listener_registered = false;
+    }
+    if (server->cursor_surface_destroy_listener_registered) {
+        wl_list_remove(&server->cursor_surface_destroy.link);
+        server->cursor_surface_destroy_listener_registered = false;
+    }
     if (server->allocator) {
         wlr_allocator_destroy(server->allocator);
     }
@@ -1017,6 +1226,22 @@ void compositor_server_destroy(struct compositor_server *server) {
     }
 
     /* Tear down in reverse creation order. */
+    if (server->cursor_set_cursor_listener_registered) {
+        wl_list_remove(&server->cursor_request_set_cursor.link);
+        server->cursor_set_cursor_listener_registered = false;
+    }
+    if (server->cursor_set_shape_listener_registered) {
+        wl_list_remove(&server->cursor_request_set_shape.link);
+        server->cursor_set_shape_listener_registered = false;
+    }
+    if (server->pointer_focus_listener_registered) {
+        wl_list_remove(&server->pointer_focus_change.link);
+        server->pointer_focus_listener_registered = false;
+    }
+    if (server->cursor_surface_destroy_listener_registered) {
+        wl_list_remove(&server->cursor_surface_destroy.link);
+        server->cursor_surface_destroy_listener_registered = false;
+    }
     if (server->clipboard) {
         clipboard_handler_destroy(server->clipboard);
         server->clipboard = NULL;

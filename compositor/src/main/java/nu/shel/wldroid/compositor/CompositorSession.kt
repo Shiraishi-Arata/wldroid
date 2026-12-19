@@ -73,6 +73,18 @@ class CompositorSession(private val config: CompositorConfig) {
                 try { Os.unsetenv("WLR_XWAYLAND_TMPDIR") } catch (_: Exception) {}
             }
 
+            // Point wlroots at the bundled XCursor theme once it has been
+            // extracted to the app cache. Without it only the small built-in
+            // fallback set is available and many cursor shapes stay as arrows.
+            if (config.cacheDir.isNotEmpty()) {
+                val cursorThemeDir = File(config.cacheDir, "cursors")
+                if (File(cursorThemeDir, ".extracted").isFile &&
+                    File(cursorThemeDir, "Adwaita/cursors/default").isFile
+                ) {
+                    Os.setenv("XCURSOR_PATH", cursorThemeDir.absolutePath, true)
+                }
+            }
+
             // Create a dedicated wayland-runtime subdirectory and clean stale sockets.
             val dir = File(config.cacheDir, "wayland-runtime")
             dir.mkdirs()
