@@ -117,8 +117,33 @@ class CompositorSession(private val config: CompositorConfig) {
      * Remove stale `wayland-*` socket and lock files left over from previous
      * crashes to avoid "address already in use" errors.
      */
+    /**
+     * Remove stale `wayland-*` socket and lock files left over from previous
+     * crashes to avoid "address already in use" errors.
+     *
+     * A socket that still accepts connections belongs to a live compositor
+     * (for example the long-lived Wayland session host, which outlives this
+     * process) and is never removed together with its lock file.
+     */
     private fun cleanStaleWaylandFiles(dir: File) {
-        dir.listFiles()?.filter { it.name.startsWith("wayland-") }?.forEach { it.delete() }
+        val files = dir.listFiles() ?: return
+        val live = files.filter { isLiveWaylandSocket(it) }.map { it.name.removeSuffix(".lock") }.toSet()
+        files.filter { it.name.startsWith("wayland-") }.forEach { file ->
+            if (file.name.removeSuffix(".lock") !in live) file.delete()
+        }
+    }
+
+    private fun isLiveWaylandSocket(file: File): Boolean {
+        if (!file.name.startsWith("wayland-") || file.name.endsWith(".lock")) return false
+        return try {
+            android.net.LocalSocket().use { socket ->
+                socket.connect(android.net.LocalSocketAddress(
+                    file.absolutePath, android.net.LocalSocketAddress.Namespace.FILESYSTEM))
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /** Reset observable state and clean stale socket files after the compositor stops. */
@@ -201,7 +226,7 @@ class CompositorSession(private val config: CompositorConfig) {
      * Safe to call after the compositor has stopped — returns 0 when the
      * native server is no longer running.
      */
-    fun getClientCount(): Int {
+    fun readClientCount(): Int {
         val count = server.nativeGetClientCount()
         _clientCount.value = count
         return count

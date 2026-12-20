@@ -348,7 +348,7 @@ class DesktopLauncher(
             return
         }
 
-        val initialClients = compositorSession.getClientCount()
+        val initialClients = compositorSession.readClientCount()
         if (initialClients <= 0) {
             emitOutput("No Wayland clients connected, session complete")
             return
@@ -366,7 +366,7 @@ class DesktopLauncher(
                 return
             }
 
-            val count = compositorSession.getClientCount()
+            val count = compositorSession.readClientCount()
 
             if (count > 0) {
                 // Clients still connected — reset drain timer.
