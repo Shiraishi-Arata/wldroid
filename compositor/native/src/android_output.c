@@ -90,8 +90,10 @@ static int frame_timer_handler(void *data) {
              output->wlr_output.frame_pending);
     }
     wlr_output_send_frame(&output->wlr_output);
-    /* Always re-arm, even when no frame listener runs. */
-    wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
+    /* Re-arm only while the output is attached; detach disarms the timer and
+     * must not be undone by an in-flight handler. */
+    if (output->wlr_output.enabled)
+        wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
     return 0;
 }
 

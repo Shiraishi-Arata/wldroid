@@ -829,6 +829,13 @@ static int on_pause_resume_event(int fd, uint32_t mask, void *data) {
             ANativeWindow_release(window);  /* attach acquires its own ref */
         }
         server->paused = false;
+        /* An idle desktop produces no damage and the new window has no valid
+         * buffer yet, which would leave the reattached output black. Force a
+         * full redraw. */
+        if (server->scene_output && server->output) {
+            wlr_damage_ring_add_whole(&server->scene_output->damage_ring);
+            wlr_output_schedule_frame(server->output);
+        }
         LOGI_COMP("Compositor resumed — output attached");
     }
 
