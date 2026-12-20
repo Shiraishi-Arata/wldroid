@@ -486,6 +486,20 @@ static void on_output_frame(struct wl_listener *listener, void *data) {
     wlr_scene_output_send_frame_done(scene_output, &now);
 }
 
+static void on_renderer_lost(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct compositor_server *server =
+        wl_container_of(listener, server, renderer_lost);
+    /* VK_ERROR_DEVICE_LOST never recovers. Stop the display and end the host
+     * process so the app sees the session die and can start a new one,
+     * instead of freezing forever on an unsignalled GPU timeline. */
+    wlr_log(WLR_ERROR, "GPU device lost; terminating the Wayland session host");
+    if (server->wl_display) {
+        wl_display_terminate(server->wl_display);
+    }
+    _exit(1);
+}
+
 static void on_output_request_state(struct wl_listener *listener, void *data) {
     (void)listener;
     struct wlr_output_event_request_state *event = data;
@@ -907,6 +921,9 @@ struct compositor_server *compositor_server_create(ANativeWindow *window,
     }
 
     wlr_renderer_init_wl_display(server->renderer, server->wl_display);
+
+    server->renderer_lost.notify = on_renderer_lost;
+    wl_signal_add(&server->renderer->events.lost, &server->renderer_lost);
 
     /* Advertise linux-dmabuf-v1 with manually constructed feedback.
      * wlr_linux_dmabuf_v1_create_with_renderer() fails on Android because

@@ -146,11 +146,14 @@ class CompositorSession(private val config: CompositorConfig) {
         }
     }
 
-    /** Reset observable state and clean stale socket files after the compositor stops. */
+    /** Reset observable state and remove this compositor's socket files after it stops. */
     private fun cleanupOnStop() {
         _socketPath.value = null
         _xwaylandDisplay.value = null
-        runtimeDir?.let { cleanStaleWaylandFiles(it) }
+        // The live-socket guard is for startup: a socket still accepting
+        // connections then belongs to another compositor. Here the files are
+        // ours and must go even if the listener has not closed yet.
+        runtimeDir?.listFiles()?.filter { it.name.startsWith("wayland-") }?.forEach { it.delete() }
     }
 
     fun pause() {

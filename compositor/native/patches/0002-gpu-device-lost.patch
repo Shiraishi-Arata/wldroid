@@ -1,0 +1,64 @@
+diff -ruN ./include/render/vulkan.h ../b/include/render/vulkan.h
+--- a/include/render/vulkan.h	2026-12-20 06:18:55.843230380 +0000
++++ b/include/render/vulkan.h	2026-12-20 06:18:55.848230715 +0000
+@@ -295,6 +295,9 @@
+ 
+ 	VkSemaphore timeline_semaphore;
+ 	uint64_t timeline_point;
++	// Set once vkQueueSubmit reports VK_ERROR_DEVICE_LOST: the device never
++	// recovers, so every later wait or submit must fail instead of blocking.
++	bool device_lost;
+ 
+ 	size_t last_pool_size;
+ 	struct wl_list descriptor_pools; // wlr_vk_descriptor_pool.link
+diff -ruN ./render/vulkan/pass.c ../b/render/vulkan/pass.c
+--- a/render/vulkan/pass.c	2026-12-20 06:18:55.841230246 +0000
++++ b/render/vulkan/pass.c	2026-12-20 06:18:55.847230648 +0000
+@@ -143,6 +143,9 @@
+ 
+ static VkResult queue_submit(struct wlr_vk_renderer *renderer,
+ 		uint32_t submit_count, const VkSubmitInfo2KHR *submit_info) {
++	if (renderer->device_lost) {
++		return VK_ERROR_DEVICE_LOST;
++	}
+ #ifdef __ANDROID__
+ 	uint32_t wait_count = 0, signal_count = 0, command_count = 0;
+ 	for (uint32_t i = 0; i < submit_count; ++i) {
+@@ -590,6 +593,7 @@
+ 
+ 	if (res != VK_SUCCESS) {
+ 		device_lost = res == VK_ERROR_DEVICE_LOST;
++		renderer->device_lost = renderer->device_lost || device_lost;
+ 		wlr_vk_error("vkQueueSubmit", res);
+ 		goto error;
+ 	}
+diff -ruN ./render/vulkan/renderer.c ../b/render/vulkan/renderer.c
+--- a/render/vulkan/renderer.c	2026-12-20 06:18:55.841230246 +0000
++++ b/render/vulkan/renderer.c	2026-12-20 06:18:55.845230514 +0000
+@@ -454,13 +454,25 @@
+ 
+ 	assert(cb->vk != VK_NULL_HANDLE && !cb->recording);
+ 
++	if (renderer->device_lost) {
++		return false;
++	}
++
+ 	VkSemaphoreWaitInfoKHR wait_info = {
+ 		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR,
+ 		.semaphoreCount = 1,
+ 		.pSemaphores = &renderer->timeline_semaphore,
+ 		.pValues = &cb->timeline_point,
+ 	};
+-	res = renderer->dev->api.vkWaitSemaphoresKHR(renderer->dev->dev, &wait_info, UINT64_MAX);
++	/* Bounded wait: a lost device never signals the timeline again, and an
++	 * unbounded wait would freeze the whole compositor. */
++	res = renderer->dev->api.vkWaitSemaphoresKHR(renderer->dev->dev, &wait_info,
++		2ull * 1000 * 1000 * 1000);
++	if (res == VK_TIMEOUT) {
++		wlr_log(WLR_ERROR, "Timed out waiting for GPU timeline point %" PRIu64,
++			cb->timeline_point);
++		return false;
++	}
+ 	if (res != VK_SUCCESS) {
+ 		wlr_vk_error("vkWaitSemaphoresKHR", res);
+ 		return false;

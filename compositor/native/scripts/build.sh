@@ -63,16 +63,20 @@ fi
 # ── Ensure Meson subproject symlinks exist (forked deps) ──
 bash "$PROJECT_ROOT/scripts/setup-meson-subprojects.sh"
 
-# Apply the Android Vulkan 1.1 compatibility patch reproducibly without
-# requiring a separate wlroots fork. Fresh clones apply it once; incremental
-# builds recognize the already-patched tree.
+# Apply the Android Vulkan 1.1 compatibility patch and the GPU device-lost
+# resilience patch reproducibly, without requiring a separate wlroots fork.
+# The patches stack, so the tree state is recognised in reverse order.
 VULKAN_PATCH="$PROJECT_ROOT/compositor/native/patches/0001-android-vulkan-1.1.patch"
-if git -C "$EXTERNAL_DIR/wlroots" apply --check "$VULKAN_PATCH" 2>/dev/null; then
-    git -C "$EXTERNAL_DIR/wlroots" apply "$VULKAN_PATCH"
+DEVICE_LOST_PATCH="$PROJECT_ROOT/compositor/native/patches/0002-gpu-device-lost.patch"
+if git -C "$EXTERNAL_DIR/wlroots" apply --reverse --check "$DEVICE_LOST_PATCH" 2>/dev/null; then
+    echo "wlroots patches already applied"
 elif git -C "$EXTERNAL_DIR/wlroots" apply --reverse --check "$VULKAN_PATCH" 2>/dev/null; then
     echo "Android Vulkan wlroots patch already applied"
+    git -C "$EXTERNAL_DIR/wlroots" apply "$DEVICE_LOST_PATCH"
+elif git -C "$EXTERNAL_DIR/wlroots" apply --check "$VULKAN_PATCH" 2>/dev/null; then
+    git -C "$EXTERNAL_DIR/wlroots" apply "$VULKAN_PATCH" "$DEVICE_LOST_PATCH"
 else
-    echo "ERROR: Android Vulkan wlroots patch does not match the pinned submodule" >&2
+    echo "ERROR: wlroots patches do not match the pinned submodule" >&2
     exit 1
 fi
 
