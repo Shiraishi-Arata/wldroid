@@ -139,13 +139,6 @@ static bool output_commit(struct wlr_output *wlr_output,
              !!(state->committed & WLR_OUTPUT_STATE_BUFFER));
     }
 
-    /* If the output mode changed, update the ANativeWindow buffer geometry. */
-    if (state->committed & WLR_OUTPUT_STATE_MODE) {
-        ANativeWindow_setBuffersGeometry(output->native_window,
-            state->custom_mode.width, state->custom_mode.height,
-            AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
-    }
-
     if (state->committed & WLR_OUTPUT_STATE_BUFFER) {
         struct wlr_buffer *buffer = state->buffer;
         struct ahb_buffer *abuf = ahb_buffer_try_from_wlr(buffer);
@@ -233,10 +226,9 @@ void android_output_attach_window(struct android_output *output,
     output->surface_control =
         ASurfaceControl_createFromWindow(window, "coder-compositor");
 
-    /* Update buffer geometry to current output dimensions. */
-    ANativeWindow_setBuffersGeometry(output->native_window,
-        output->wlr_output.width, output->wlr_output.height,
-        AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
+    /* Buffers are presented through ASurfaceControl; reconfiguring the
+     * SurfaceView producer here destroys its Surface and makes the display
+     * blink, so the window geometry is left alone. */
 
     /* Re-enable the wlr_output. */
     struct wlr_output_state state;
