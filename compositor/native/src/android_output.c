@@ -153,6 +153,14 @@ static bool output_commit(struct wlr_output *wlr_output,
                  buffer->width, buffer->height);
         }
 
+        /* Hold the buffer until the next commit: releasing it immediately
+         * lets the swapchain reuse it while SurfaceFlinger may still be
+         * scanning it out, which shows as a black flash. */
+        if (output->held_buffer) {
+            wlr_buffer_unlock(output->held_buffer);
+        }
+        output->held_buffer = wlr_buffer_lock(buffer);
+
         struct wlr_output_event_present event = {
             .output = wlr_output,
             .commit_seq = wlr_output->commit_seq + 1,
@@ -175,6 +183,11 @@ static void output_destroy(struct wlr_output *wlr_output) {
         wl_event_source_remove(output->frame_timer);
     }
 
+    if (output->held_buffer) {
+        wlr_buffer_unlock(output->held_buffer);
+        output->held_buffer = NULL;
+    }
+
     if (output->surface_control) {
         ASurfaceControl_release((ASurfaceControl *)output->surface_control);
     }
@@ -193,6 +206,11 @@ static void output_destroy(struct wlr_output *wlr_output) {
 void android_output_detach_window(struct android_output *output) {
     /* Disarm frame timer so no more frames fire while detached. */
     wl_event_source_timer_update(output->frame_timer, 0);
+
+    if (output->held_buffer) {
+        wlr_buffer_unlock(output->held_buffer);
+        output->held_buffer = NULL;
+    }
 
     /* Disable the wlr_output. */
     struct wlr_output_state state;

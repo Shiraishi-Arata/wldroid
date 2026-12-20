@@ -28,6 +28,10 @@ struct android_output {
 
     struct wl_event_source *frame_timer;
     int frame_delay_ms;              /* 1000 / 60 ≈ 16 ms */
+
+    /* The last presented buffer, kept locked for one more frame so the
+     * swapchain cannot hand it out while the display still reads it. */
+    struct wlr_buffer *held_buffer;
 };
 
 /**
