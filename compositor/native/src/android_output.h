@@ -9,6 +9,7 @@
 #define ANDROID_OUTPUT_H
 
 #include <android/native_window.h>
+#include <stdatomic.h>
 #include <wayland-server-core.h>
 #include <wlr/types/wlr_output.h>
 
@@ -16,6 +17,18 @@
 struct android_backend;
 
 #define ANDROID_DEFAULT_REFRESH (60 * 1000) /* 60 Hz in mHz */
+
+/* Shared with ASurfaceTransaction completion callbacks, which run on an
+ * arbitrary thread and may outlive the output.  refs starts at one for the
+ * output; every in-flight transaction adds one more. */
+struct android_present_tracker {
+    atomic_int refs;
+    atomic_int in_flight;
+    /* Transactions SurfaceFlinger has completed (latched) but whose buffer
+     * has not been released back to the swapchain yet. */
+    atomic_int completed;
+    atomic_llong last_complete_ns;
+};
 
 struct android_output {
     struct wlr_output wlr_output;    /* MUST be first member */
@@ -28,10 +41,18 @@ struct android_output {
 
     struct wl_event_source *frame_timer;
     int frame_delay_ms;              /* 1000 / 60 ≈ 16 ms */
+    bool presenting;                /* false while detached/paused */
+    /* Drop the transparent "modeset" buffer wlroots attaches when the output
+     * is re-enabled: it would flash a cleared frame on every resume. */
+    bool skip_next_empty;
 
-    /* The last presented buffer, kept locked for one more frame so the
-     * swapchain cannot hand it out while the display still reads it. */
-    struct wlr_buffer *held_buffer;
+    /* Presented buffers in presentation order, kept locked until a newer
+     * buffer has been latched by SurfaceFlinger (or a stall timeout). */
+    struct wl_list held_buffers;
+    int held_buffer_count;
+
+    /* Tracks ASurfaceTransaction completions for frame pacing. */
+    struct android_present_tracker *present_tracker;
 };
 
 /**

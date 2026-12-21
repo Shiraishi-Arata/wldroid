@@ -481,6 +481,12 @@ static void on_output_frame(struct wl_listener *listener, void *data) {
                   server->output ? server->output->height : 0);
     }
 
+    /* A failed commit (e.g. the swapchain is exhausted because the display
+     * has not released a buffer yet) must not be reported to clients as a
+     * completed frame: they would render even more and deepen the backlog. */
+    if (!committed)
+        return;
+
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     wlr_scene_output_send_frame_done(scene_output, &now);
@@ -834,8 +840,8 @@ static int on_pause_resume_event(int fd, uint32_t mask, void *data) {
         LOGI_COMP("Compositor paused — output detached");
     } else if (cmd == 'R') {
         /* Resume: attach the pending window. */
-        ANativeWindow *window = server->pending_resume_window;
-        server->pending_resume_window = NULL;
+        ANativeWindow *window = __atomic_exchange_n(
+            &server->pending_resume_window, NULL, __ATOMIC_ACQ_REL);
         if (server->output && window) {
             struct android_output *output =
                 wl_container_of(server->output, output, wlr_output);
@@ -1189,6 +1195,9 @@ err_alloc:
     }
 err_renderer:
     if (server->renderer) {
+        /* The lost listener is attached to the renderer's signal: wlroots
+         * asserts that no listener remains when the renderer is destroyed. */
+        wl_list_remove(&server->renderer_lost.link);
         wlr_renderer_destroy(server->renderer);
     }
 err_backend:
@@ -1334,10 +1343,26 @@ void compositor_server_destroy(struct compositor_server *server) {
      * about to be freed anyway.
      */
 
+    /* Destroy the scene first: its wlr_scene_output addon listens on the
+     * output and is removed with the scene. */
     wlr_scene_node_destroy(&server->scene->tree.node);
-    wlr_allocator_destroy(server->allocator);
-    wlr_renderer_destroy(server->renderer);
+    if (server->output_layout) {
+        wlr_output_layout_destroy(server->output_layout);
+        server->output_layout = NULL;
+    }
+    /* The output's destroy callback finalizes the wlr_output (global,
+     * swapchain, addons) and frees it.  It references the allocator and the
+     * renderer, so it must run before either is destroyed. */
+    if (server->output) {
+        wlr_output_destroy(server->output);
+        server->output = NULL;
+    }
     wlr_backend_destroy(server->backend);
+    wlr_allocator_destroy(server->allocator);
+    /* Detach the device-lost listener before the renderer goes away; wlroots
+     * asserts the signal has no listeners left in wlr_renderer_destroy(). */
+    wl_list_remove(&server->renderer_lost.link);
+    wlr_renderer_destroy(server->renderer);
     wl_display_destroy(server->wl_display);
     free(server);
 }
@@ -1365,10 +1390,13 @@ void compositor_server_pause(struct compositor_server *server) {
 void compositor_server_resume(struct compositor_server *server,
                               ANativeWindow *window) {
     if (!server || server->pause_resume_pipe[1] < 0 || !window) return;
-    /* Acquire a reference for the compositor thread to consume. */
+    /* Acquire a reference for the compositor thread to consume.  A second
+     * resume before the first is consumed must not leak the old window. */
     ANativeWindow_acquire(window);
-    server->pending_resume_window = window;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    ANativeWindow *old = __atomic_exchange_n(&server->pending_resume_window,
+                                             window, __ATOMIC_ACQ_REL);
+    if (old)
+        ANativeWindow_release(old);
     char c = 'R';
     write(server->pause_resume_pipe[1], &c, 1);
 }
