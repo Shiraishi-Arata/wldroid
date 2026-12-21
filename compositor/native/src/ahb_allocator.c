@@ -83,6 +83,9 @@ static void ahb_buffer_destroy(struct wlr_buffer *wlr_buffer) {
     if (buf->ahb) {
         AHardwareBuffer_release(buf->ahb);
     }
+    /* Finalize buffer addons (the Vulkan renderer hangs its image/memory
+     * off every buffer it renders into) before freeing the wrapper. */
+    wlr_buffer_finish(wlr_buffer);
     free(buf);
 }
 
