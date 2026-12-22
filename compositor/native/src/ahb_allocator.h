@@ -44,4 +44,11 @@ struct ahb_buffer *ahb_buffer_try_from_wlr(struct wlr_buffer *buffer);
  */
 bool ahb_dmabuf_export_available(void);
 
+/**
+ * Return a dup()ed DMA-BUF fd for @buf, or -1 if the AHB cannot be exported.
+ * The caller owns the fd and must close() it.  Used to export the buffer's
+ * implicit fence before presenting it.
+ */
+int ahb_buffer_export_dmabuf(struct ahb_buffer *buf);
+
 #endif /* AHB_ALLOCATOR_H */

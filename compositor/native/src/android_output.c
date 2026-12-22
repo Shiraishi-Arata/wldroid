@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 #include <android/choreographer.h>
@@ -31,6 +32,23 @@
 #include "android_output.h"
 #include "ahb_allocator.h"
 #include <drm_fourcc.h>
+
+/* DMA-BUF sync-file export, used to hand the render fence to SurfaceFlinger.
+ * The NDK ships linux/dma-buf.h on current releases; keep local definitions
+ * so older sysroots still build. */
+#if __has_include(<linux/dma-buf.h>)
+#include <linux/dma-buf.h>
+#endif
+#ifndef DMA_BUF_IOCTL_EXPORT_SYNC_FILE
+#define DMA_BUF_SYNC_READ (1 << 0)
+struct dma_buf_export_sync_file {
+    uint32_t flags;
+    int32_t fd;
+};
+#define DMA_BUF_BASE 'b'
+#define DMA_BUF_IOCTL_EXPORT_SYNC_FILE \
+    _IOWR(DMA_BUF_BASE, 2, struct dma_buf_export_sync_file)
+#endif
 
 #define LOG_TAG "AndroidOutput"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -135,6 +153,28 @@ static void release_held_buffers(struct android_output *output, bool all) {
 }
 
 /**
+ * Export the buffer's read fence as a sync file, or -1 when the driver has no
+ * pending writes.  wlroots imports the render semaphore into the output
+ * dma-buf when implicit-sync interop is available, so this fence tells
+ * SurfaceFlinger when the pixels are actually complete.
+ */
+static int export_read_fence(struct ahb_buffer *abuf) {
+    int dmabuf_fd = ahb_buffer_export_dmabuf(abuf);
+    if (dmabuf_fd < 0)
+        return -1;
+
+    int fence = -1;
+    struct dma_buf_export_sync_file arg = {
+        .flags = DMA_BUF_SYNC_READ,
+        .fd = -1,
+    };
+    if (ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &arg) == 0)
+        fence = arg.fd;
+    close(dmabuf_fd);
+    return fence;
+}
+
+/**
  * Present a buffer from our AHB allocator via ASurfaceTransaction (zero-copy).
  * Returns true on success, false if the path is unavailable.
  */
@@ -159,7 +199,9 @@ static bool commit_ahb_surface_control(struct android_output *output,
         ASurfaceTransaction_setOnComplete(txn, tracker, present_complete);
     }
 
-    ASurfaceTransaction_setBuffer(txn, sc, abuf->ahb, -1 /* no fence */);
+    /* The transaction takes ownership of the fence. */
+    int fence = export_read_fence(abuf);
+    ASurfaceTransaction_setBuffer(txn, sc, abuf->ahb, fence);
     ASurfaceTransaction_setVisibility(txn, sc,
                                       1 /* ASURFACE_TRANSACTION_VISIBILITY_SHOW */);
     ASurfaceTransaction_apply(txn);

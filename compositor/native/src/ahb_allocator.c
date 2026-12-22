@@ -253,3 +253,15 @@ struct ahb_buffer *ahb_buffer_try_from_wlr(struct wlr_buffer *buffer) {
     struct ahb_buffer *abuf;
     return wl_container_of(buffer, abuf, base);
 }
+
+int ahb_buffer_export_dmabuf(struct ahb_buffer *buf) {
+    pthread_once(&native_handle_once, init_native_handle_fn);
+    if (!get_native_handle || !buf)
+        return -1;
+
+    const ahb_native_handle_t *handle = get_native_handle(buf->ahb);
+    if (!handle || handle->numFds < 1)
+        return -1;
+
+    return fcntl(handle->data[0], F_DUPFD_CLOEXEC, 0);
+}
