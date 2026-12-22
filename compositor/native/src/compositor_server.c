@@ -529,7 +529,10 @@ static void focus_toplevel(struct compositor_toplevel *ct) {
                 /* Keep Ozone activated — it needs to think it has focus */
                 continue;
             }
-            wlr_xdg_toplevel_set_activated(other->toplevel, false);
+            /* A toplevel that has not committed yet has no xdg surface state
+             * to configure; wlroots asserts on it. */
+            if (other->toplevel->base->initialized)
+                wlr_xdg_toplevel_set_activated(other->toplevel, false);
         }
     }
 
@@ -537,7 +540,8 @@ static void focus_toplevel(struct compositor_toplevel *ct) {
     wlr_scene_node_raise_to_top(&ct->scene_tree->node);
 
     /* Activate the toplevel visually. */
-    wlr_xdg_toplevel_set_activated(ct->toplevel, true);
+    if (ct->toplevel->base->initialized)
+        wlr_xdg_toplevel_set_activated(ct->toplevel, true);
 
     /* Give keyboard focus — but SKIP for rendering-only surfaces.
      * The EGL wrapper's surface has no Chromium keyboard handler.
@@ -800,6 +804,10 @@ static int on_resize_event(int fd, uint32_t mask, void *data) {
     /* Resize tracked toplevels that were sized to the full output. */
     struct compositor_toplevel *ct;
     wl_list_for_each(ct, &server->toplevels, link) {
+        /* Skip surfaces with no committed state yet: wlroots asserts when a
+         * configure is scheduled on an uninitialized xdg surface. */
+        if (!ct->toplevel->base->initialized)
+            continue;
         if (ct->toplevel->current.fullscreen ||
             ((int)ct->toplevel->current.width == old_width &&
              (int)ct->toplevel->current.height == old_height)) {
