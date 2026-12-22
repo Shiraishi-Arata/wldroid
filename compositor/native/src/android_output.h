@@ -9,7 +9,9 @@
 #define ANDROID_OUTPUT_H
 
 #include <android/native_window.h>
+#include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <wayland-server-core.h>
 #include <wlr/types/wlr_output.h>
 
@@ -45,6 +47,18 @@ struct android_output {
     /* Drop the transparent "modeset" buffer wlroots attaches when the output
      * is re-enabled: it would flash a cleared frame on every resume. */
     bool skip_next_empty;
+
+    /* Vsync pacing: AChoreographer runs on its own looper thread and forwards
+     * vsync timestamps over a pipe into the compositor event loop, so frame
+     * events are phase-locked to the display instead of a free-running timer.
+     * The timer above stays as a fallback if vsync cannot be started. */
+    struct wl_event_source *vsync_source;
+    int vsync_pipe[2];
+    pthread_t vsync_thread;
+    bool vsync_thread_started;
+    atomic_bool vsync_running;
+    atomic_bool vsync_ready;         /* first vsync callback received */
+    int64_t last_vsync_ns;
 
     /* Presented buffers in presentation order, kept locked until a newer
      * buffer has been latched by SurfaceFlinger (or a stall timeout). */

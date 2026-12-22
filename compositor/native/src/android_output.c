@@ -4,11 +4,19 @@
  * Buffers must come from the AHB allocator and are presented zero-copy via
  * ASurfaceTransaction_setBuffer. There is no CPU presentation fallback.
  *
- * Frame pacing uses a wl_event_loop timer that fires every ~16 ms (60 Hz).
+ * Frame pacing is driven by display vsync (AChoreographer), forwarded into
+ * the event loop from a dedicated looper thread; a ~16 ms timer is the
+ * fallback when vsync is unavailable.
  */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <android/choreographer.h>
+#include <android/looper.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/surface_control.h>
@@ -160,12 +168,105 @@ static bool commit_ahb_surface_control(struct android_output *output,
 }
 
 /* ------------------------------------------------------------------ */
-/* Frame timer                                                         */
+/* Frame pacing                                                        */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Vsync pacing
+ *
+ * AChoreographer must be driven from a thread with a Looper, which the
+ * compositor event-loop thread is not.  A dedicated thread prepares an
+ * ALooper, posts a self-renewing frame callback, and forwards each vsync
+ * timestamp through a pipe.  The compositor drains the pipe on its event
+ * loop and emits at most one wlr_output frame event per vsync, so rendering
+ * is phase-locked to the display instead of drifting against a 16 ms timer.
+ */
+
+static void vsync_frame_callback(int64_t frame_time_ns, void *data) {
+    struct android_output *output = data;
+
+    if (!atomic_load_explicit(&output->vsync_running, memory_order_relaxed))
+        return;
+
+    AChoreographer *choreographer = AChoreographer_getInstance();
+    if (choreographer) {
+        AChoreographer_postFrameCallback(choreographer, vsync_frame_callback,
+                                         output);
+    }
+    /* Only claim pacing once a callback actually arrives: if vsync is broken
+     * the frame timer must keep driving the output. */
+    atomic_store_explicit(&output->vsync_ready, true, memory_order_release);
+    if (output->vsync_pipe[1] >= 0) {
+        ssize_t n = write(output->vsync_pipe[1], &frame_time_ns,
+                          sizeof(frame_time_ns));
+        (void)n;
+    }
+}
+
+static void *vsync_thread_main(void *data) {
+    struct android_output *output = data;
+
+    ALooper *looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    if (!looper)
+        return NULL;
+    AChoreographer *choreographer = AChoreographer_getInstance();
+    if (!choreographer)
+        return NULL;
+
+    if (!atomic_load_explicit(&output->vsync_running, memory_order_relaxed))
+        return NULL;
+
+    AChoreographer_postFrameCallback(choreographer, vsync_frame_callback,
+                                     output);
+
+    /* Bounded poll: shutdown only has to flip vsync_running, and the looper
+     * is owned by this thread, so nobody else may touch it. */
+    while (atomic_load_explicit(&output->vsync_running, memory_order_relaxed))
+        ALooper_pollOnce(50, NULL, NULL, NULL);
+    return NULL;
+}
+
+static int vsync_pipe_handler(int fd, uint32_t mask, void *data) {
+    struct android_output *output = data;
+    int64_t ts, latest = 0;
+    ssize_t n;
+
+    (void)mask;
+    while ((n = read(fd, &ts, sizeof(ts))) == (ssize_t)sizeof(ts)) {
+        latest = ts;
+    }
+    if (latest == 0)
+        return 0;
+
+    release_held_buffers(output, false);
+
+    if (!output->presenting || !output->wlr_output.enabled)
+        return 0;
+
+    int64_t period = (int64_t)output->frame_delay_ms * 1000000;
+    if (period <= 0)
+        period = 16666666;
+    if (latest <= output->last_vsync_ns)
+        return 0;
+    output->last_vsync_ns = latest;
+
+    /* Rendering overran the frame: skip this vsync so the next one starts on
+     * phase instead of accumulating drift. */
+    if (now_ns() - latest > period / 2)
+        return 0;
+
+    wlr_output_send_frame(&output->wlr_output);
+    return 0;
+}
+
+/* Fallback pacing when vsync is unavailable: a free-running frame timer. */
 static int frame_timer_handler(void *data) {
     struct android_output *output = data;
     static int timer_count = 0;
+
+    /* Vsync pacing took over; leave the timer disarmed. */
+    if (atomic_load_explicit(&output->vsync_ready, memory_order_relaxed))
+        return 0;
 
     release_held_buffers(output, false);
     if (++timer_count <= 5 || timer_count % 60 == 0) {
@@ -188,12 +289,13 @@ static int frame_timer_handler(void *data) {
             ready = false;
     }
 
-    if (output->presenting && ready)
-        wlr_output_send_frame(&output->wlr_output);
-    /* Re-arm only while the output is attached; detach disarms the timer and
-     * must not be undone by an in-flight handler. */
-    if (output->presenting && output->wlr_output.enabled)
+    if (output->presenting && output->wlr_output.enabled) {
+        /* Rearm before rendering: rearming after the commit would add the
+         * render time to every interval. */
         wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
+        if (ready)
+            wlr_output_send_frame(&output->wlr_output);
+    }
     return 0;
 }
 
@@ -248,8 +350,11 @@ static bool output_commit(struct wlr_output *wlr_output,
         if (output->skip_next_empty &&
             !(state->committed & WLR_OUTPUT_STATE_DAMAGE)) {
             output->skip_next_empty = false;
-            wl_event_source_timer_update(output->frame_timer,
-                                        output->frame_delay_ms);
+            if (!atomic_load_explicit(&output->vsync_ready,
+                                      memory_order_relaxed)) {
+                wl_event_source_timer_update(output->frame_timer,
+                                            output->frame_delay_ms);
+            }
             return true;
         }
         output->skip_next_empty = false;
@@ -285,7 +390,12 @@ static bool output_commit(struct wlr_output *wlr_output,
         }
 
         struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (output->last_vsync_ns > 0) {
+            now.tv_sec = output->last_vsync_ns / 1000000000ll;
+            now.tv_nsec = output->last_vsync_ns % 1000000000ll;
+        } else {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+        }
         struct wlr_output_event_present event = {
             .output = wlr_output,
             .commit_seq = wlr_output->commit_seq + 1,
@@ -296,8 +406,9 @@ static bool output_commit(struct wlr_output *wlr_output,
         wlr_output_send_present(wlr_output, &event);
     }
 
-    if (output->presenting)
-        wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
+    /* No timer rearm here: the next frame is driven by the vsync pipe (or by
+     * frame_timer_handler in the fallback path).  Rearming after the commit
+     * would add the render time to every interval. */
     return true;
 }
 
@@ -306,6 +417,21 @@ static void output_destroy(struct wlr_output *wlr_output) {
         wl_container_of(wlr_output, output, wlr_output);
 
     wl_list_remove(&output->link);
+
+    /* Stop vsync forwarding before the event source and pipe go away. */
+    atomic_store_explicit(&output->vsync_running, false, memory_order_relaxed);
+    if (output->vsync_thread_started) {
+        pthread_join(output->vsync_thread, NULL);
+    }
+    if (output->vsync_source) {
+        wl_event_source_remove(output->vsync_source);
+    }
+    if (output->vsync_pipe[0] >= 0) {
+        close(output->vsync_pipe[0]);
+    }
+    if (output->vsync_pipe[1] >= 0) {
+        close(output->vsync_pipe[1]);
+    }
 
     if (output->frame_timer) {
         wl_event_source_remove(output->frame_timer);
@@ -460,7 +586,7 @@ struct wlr_output *android_output_create(struct android_backend *backend,
              "fail until it is recreated");
     }
 
-    /* Frame timer — fires once per frame interval. */
+    /* Frame timer — fallback pacing if vsync cannot be started. */
     output->frame_timer =
         wl_event_loop_add_timer(loop, frame_timer_handler, output);
     /* Arm the timer to kick off the first frame.
@@ -470,6 +596,36 @@ struct wlr_output *android_output_create(struct android_backend *backend,
     wl_event_source_timer_update(output->frame_timer, output->frame_delay_ms);
     LOGI("Frame timer armed: delay=%dms, output=%p",
          output->frame_delay_ms, (void *)output);
+
+    /* Vsync pacing.  If any step fails the frame timer above keeps driving
+     * the output. */
+    output->vsync_pipe[0] = output->vsync_pipe[1] = -1;
+    atomic_init(&output->vsync_running, true);
+    atomic_init(&output->vsync_ready, false);
+    if (pipe2(output->vsync_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+        output->vsync_source = wl_event_loop_add_fd(loop, output->vsync_pipe[0],
+                                                   WL_EVENT_READABLE,
+                                                   vsync_pipe_handler, output);
+        if (output->vsync_source &&
+            pthread_create(&output->vsync_thread, NULL, vsync_thread_main,
+                           output) == 0) {
+            output->vsync_thread_started = true;
+            LOGI("Vsync pacing started");
+        } else {
+            atomic_store_explicit(&output->vsync_running, false,
+                                  memory_order_relaxed);
+            if (output->vsync_source) {
+                wl_event_source_remove(output->vsync_source);
+                output->vsync_source = NULL;
+            }
+            close(output->vsync_pipe[0]);
+            close(output->vsync_pipe[1]);
+            output->vsync_pipe[0] = output->vsync_pipe[1] = -1;
+            LOGI("Vsync pacing unavailable; using the frame timer");
+        }
+    } else {
+        LOGI("Vsync pipe unavailable; using the frame timer");
+    }
 
     /* Add to backend output list. */
     wl_list_insert(&backend->outputs, &output->link);
