@@ -602,7 +602,11 @@ struct wlr_output *android_output_create(struct android_backend *backend,
     output->vsync_pipe[0] = output->vsync_pipe[1] = -1;
     atomic_init(&output->vsync_running, true);
     atomic_init(&output->vsync_ready, false);
-    if (pipe2(output->vsync_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+    if (pipe(output->vsync_pipe) == 0) {
+        for (int i = 0; i < 2; i++) {
+            fcntl(output->vsync_pipe[i], F_SETFD, FD_CLOEXEC);
+            fcntl(output->vsync_pipe[i], F_SETFL, O_NONBLOCK);
+        }
         output->vsync_source = wl_event_loop_add_fd(loop, output->vsync_pipe[0],
                                                    WL_EVENT_READABLE,
                                                    vsync_pipe_handler, output);
