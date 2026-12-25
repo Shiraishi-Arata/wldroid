@@ -425,6 +425,7 @@ static void dispatch_pointer_motion(struct compositor_server *server,
                                     const struct input_event *ev) {
     double dx = ev->pointer_motion.dx;
     double dy = ev->pointer_motion.dy;
+    bool relative = (dx != 0.0 || dy != 0.0);
 
     /* A locked pointer keeps its position; only relative deltas advance. */
     if (active_constraint &&
@@ -482,8 +483,15 @@ static void dispatch_pointer_motion(struct compositor_server *server,
     pointer_surface_y = sy;
     notify_relative_motion(server, ev);
     if (surface) {
-        wlr_seat_pointer_notify_motion(server->seat, ev->timestamp_msec,
-                                       sx, sy);
+        /* Relative (trackpad/finger) input already emits a relative-motion event.
+         * Sending absolute wl_pointer.motion for the same movement makes nested
+         * wlroots clients (e.g. sway) apply the delta twice and can fight the
+         * accumulated absolute position. Absolute-only moves (center/click) still
+         * update the pointer position. */
+        if (!relative) {
+            wlr_seat_pointer_notify_motion(server->seat, ev->timestamp_msec,
+                                           sx, sy);
+        }
     }
     wlr_seat_pointer_notify_frame(server->seat);
     /* Keep the cursor image on the same absolute coordinates the seat and
