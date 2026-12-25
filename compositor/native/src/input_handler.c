@@ -421,21 +421,6 @@ static void notify_relative_motion(struct compositor_server *server,
         (uint64_t)ev->timestamp_msec * 1000, dx, dy, dx, dy);
 }
 
-/* A locked pointer normally only reports relative motion. Some games read
- * wl_pointer absolute positions even while locked (the trackpad path sends a
- * tracked absolute position alongside the relative delta), so forward that
- * position too. Relative-pointer clients still receive only the delta. */
-static void send_absolute_motion_locked(struct compositor_server *server,
-                                       const struct input_event *ev) {
-    pointer_x = ev->pointer_motion.x;
-    pointer_y = ev->pointer_motion.y;
-    wlr_seat_pointer_notify_motion(server->seat, ev->timestamp_msec,
-                                  ev->pointer_motion.x, ev->pointer_motion.y);
-    if (server->cursor && pointer)
-        wlr_cursor_warp(server->cursor, &pointer->base,
-                        ev->pointer_motion.x, ev->pointer_motion.y);
-}
-
 static void dispatch_pointer_motion(struct compositor_server *server,
                                     const struct input_event *ev) {
     double dx = ev->pointer_motion.dx;
@@ -445,7 +430,6 @@ static void dispatch_pointer_motion(struct compositor_server *server,
     if (active_constraint &&
             active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
         notify_relative_motion(server, ev);
-        send_absolute_motion_locked(server, ev);
         wlr_seat_pointer_notify_frame(server->seat);
         return;
     }
@@ -479,7 +463,6 @@ static void dispatch_pointer_motion(struct compositor_server *server,
     if (active_constraint &&
             active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
         notify_relative_motion(server, ev);
-        send_absolute_motion_locked(server, ev);
         wlr_seat_pointer_notify_frame(server->seat);
         return;
     }
